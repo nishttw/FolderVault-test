@@ -87,7 +87,7 @@ public sealed class ChunkedFileStore : IDisposable
         CryptographicOperations.ZeroMemory(rawFileKey);
         CryptographicOperations.ZeroMemory(rawMacKey);
 
-        var stream = new FileStream(blobPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.RandomAccess);
+        var stream = new FileStream(blobPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.RandomAccess);
         try
         {
             WriteAuthenticatedHeaderInternal(stream, blobId, 0, pinnedMacKey.Bytes);
@@ -117,7 +117,7 @@ public sealed class ChunkedFileStore : IDisposable
         CryptographicOperations.ZeroMemory(rawFileKey);
         CryptographicOperations.ZeroMemory(rawMacKey);
 
-        var stream = new FileStream(blobPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.RandomAccess);
+        var stream = new FileStream(blobPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.RandomAccess);
         try
         {
             string walPath = blobPath + ".wal";
@@ -434,25 +434,25 @@ public sealed class ChunkedFileStore : IDisposable
         byte[] walMac = HMACSHA256.HashData(_headerMacKey.Bytes, walBody);
 
         // Step 1: Durably commit the entire multi-chunk FVTX transaction journal BEFORE touching .fvb
-        using (var walStream = new FileStream(_walPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        using (var walStream = new FileStream(_walPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
         {
             walStream.Write(walBody);
             walStream.Write(walMac);
             walStream.Flush(flushToDisk: true);
         }
 
-        // Step 2: Apply all chunks to .fvb
+        // Step 2: Apply all chunks to .fvb, then write the authenticated header and flush once
         for (int i = 0; i < entries.Count; i++)
         {
             var e = entries[i];
             long diskOffset = HeaderSize + e.ChunkIndex * EncryptedChunkStride;
-            _stream.Seek(diskOffset, SeekOrigin.Begin);
+            if (_stream.Position != diskOffset)
+                _stream.Seek(diskOffset, SeekOrigin.Begin);
             _stream.Write(e.EncryptedRecord);
-            _stream.Flush(flushToDisk: true);
             onAfterChunkApplied?.Invoke(i);
         }
 
-        // Step 3: Write authenticated header & adjust physical length if shrinking
+        // Step 3: Write authenticated header & adjust physical length if shrinking, then flush once
         WriteAuthenticatedHeaderInternal(_stream, _blobId, newLogicalLength, _headerMacKey.Bytes);
         long expectedPhys = CalculatePhysicalSize(newLogicalLength);
         if (_stream.Length > expectedPhys)

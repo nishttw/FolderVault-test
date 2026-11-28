@@ -307,7 +307,7 @@ public sealed class VaultManager : IDisposable
                     };
                 }
 
-                byte[] copyBuf = new byte[ChunkedFileStore.PlaintextChunkSize];
+                byte[] copyBuf = new byte[ChunkedFileStore.PlaintextChunkSize * 64];
                 try
                 {
                     foreach (string file in sourceFiles)
@@ -322,12 +322,20 @@ public sealed class VaultManager : IDisposable
                         using (var src = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
                         {
                             long offset = 0;
-                            int read;
-                            while ((read = src.Read(copyBuf, 0, copyBuf.Length)) > 0)
+                            while (true)
                             {
-                                sha.AppendData(copyBuf, 0, read);
-                                store.Write(offset, copyBuf.AsSpan(0, read));
-                                offset += read;
+                                int totalRead = 0;
+                                while (totalRead < copyBuf.Length)
+                                {
+                                    int n = src.Read(copyBuf, totalRead, copyBuf.Length - totalRead);
+                                    if (n == 0) break;
+                                    totalRead += n;
+                                }
+                                if (totalRead == 0) break;
+
+                                sha.AppendData(copyBuf, 0, totalRead);
+                                store.Write(offset, copyBuf.AsSpan(0, totalRead));
+                                offset += totalRead;
                             }
                             store.Flush();
                         }
@@ -1029,7 +1037,8 @@ public sealed class VaultManager : IDisposable
                     vm.DisplayName,
                     vm.VaultStoreDirectory,
                     vm.OriginalFolderPath,
-                    masterKey);
+                    masterKey,
+                    msg => StatusMessage?.Invoke(msg));
 
                 vm.IsUnlocked = true;
                 vm.UnlockedAtUtc = DateTime.UtcNow;
@@ -1208,7 +1217,11 @@ public sealed class VaultManager : IDisposable
                         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                         string blobPath = Path.Combine(vm.VaultStoreDirectory, "blobs", fileEntry.BlobId.ToString("N") + ".fvb");
 
-                        using var store = ChunkedFileStore.OpenExisting(blobPath, fileEntry.BlobId, contentRootKey, fileEntry.PlaintextSize);
+                        using var store = ChunkedFileStore.OpenExisting(blobPath, fileEntry.BlobId, contentRootKey, expectedManifestLength: null);
+                        if (store.LogicalLength != fileEntry.PlaintextSize)
+                        {
+                            Trace.TraceInformation($"Unprotect reconciliation: '{fileEntry.VirtualPath}' index size ({fileEntry.PlaintextSize}) differed from authenticated FVB2 header ({store.LogicalLength}).");
+                        }
                         using var dest = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None);
                         long offset = 0;
                         while (offset < store.LogicalLength)

@@ -104,7 +104,8 @@ public sealed class VaultMountManager : IDisposable
         string displayName,
         string vaultStoreDir,
         string mountDirectoryPath,
-        byte[] masterKey)
+        byte[] masterKey,
+        Action<string>? log = null)
     {
         EnsureNtfsVolume(mountDirectoryPath);
 
@@ -120,7 +121,7 @@ public sealed class VaultMountManager : IDisposable
                 Directory.Delete(mountDirectoryPath);
             }
 
-            var fs = new EncryptedVaultFileSystem(vaultId, displayName, vaultStoreDir, masterKey);
+            var fs = new EncryptedVaultFileSystem(vaultId, displayName, vaultStoreDir, masterKey, log);
             var host = new FileSystemHost(fs);
 
             int status = host.Mount(mountDirectoryPath, SecurityDescriptor: null, Synchronized: true, DebugLog: 0);
