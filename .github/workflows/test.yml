@@ -1,27 +1,32 @@
-name: FolderVault off-PC test
+name: FolderVault CI
 
 on:
   push:
   workflow_dispatch:
 
 jobs:
-  test:
+  quick:
+    if: github.event_name == 'push'
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 25
     defaults:
       run:
         shell: pwsh
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
       DOTNET_NOLOGO: "1"
+      FV_TEST_MODE: "quick"
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Set result paths
         run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\results\tables" | Out-Null
           "RESULTS=$env:RUNNER_TEMP\results" | Out-File -Append $env:GITHUB_ENV
           "REVIEW_REPORT=$env:RUNNER_TEMP\results\review-report.md" | Out-File -Append $env:GITHUB_ENV
+          "HARDENING_REPORT=$env:RUNNER_TEMP\results\hardening-report.md" | Out-File -Append $env:GITHUB_ENV
+          "HARDENING_TABLE_DIR=$env:RUNNER_TEMP\results\tables" | Out-File -Append $env:GITHUB_ENV
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -31,7 +36,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          New-Item -ItemType Directory -Force $env:RESULTS | Out-Null
           gh release download --repo winfsp/winfsp --pattern "winfsp-*.msi" --dir $env:RUNNER_TEMP
           $msi = Get-ChildItem $env:RUNNER_TEMP -Filter "winfsp-*.msi" | Select-Object -First 1
           Write-Host "Installing $($msi.Name)"
@@ -39,52 +43,51 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "WinFsp install failed: $($p.ExitCode)" }
           "WinFsp installer: $($msi.Name)" | Out-File -Append "$env:RESULTS\versions.txt"
 
-      - name: "Original step 1: Python source check"
+      - name: "Python source check"
         id: spec
         continue-on-error: true
         working-directory: FolderVault_v2.4
-        run: python tests/verify_v2_4_spec.py
+        run: python tests/verify_v2_4_spec.py 2>&1 | Tee-Object "$env:RESULTS\spec.log"; exit $LASTEXITCODE
 
       - name: "Compile the app"
         id: build
         continue-on-error: true
         run: dotnet build FolderVault_v2.4/src/FolderVault/FolderVault.csproj -c Release -warnaserror- 2>&1 | Tee-Object "$env:RESULTS\build.log"; exit $LASTEXITCODE
 
-      - name: "Original step 2: its own tests, exactly as build.bat runs them"
+      - name: "Original tests"
         id: orig
         continue-on-error: true
-        run: dotnet test FolderVault_v2.4/tests/FolderVault.Tests/FolderVault.Tests.csproj -c Release --logger "trx;LogFileName=original.trx" --logger "console;verbosity=normal" --results-directory $env:RESULTS
+        run: dotnet test FolderVault_v2.4/tests/FolderVault.Tests/FolderVault.Tests.csproj -c Release --logger "trx;LogFileName=original.trx" --logger "console;verbosity=normal" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\original.log"; exit $LASTEXITCODE
 
-      - name: "Original tests again, with the self-contained reference check relaxed"
-        id: orig_retry
-        if: steps.orig.outcome == 'failure'
-        continue-on-error: true
-        run: dotnet test FolderVault_v2.4/tests/FolderVault.Tests/FolderVault.Tests.csproj -c Release -p:ValidateExecutableReferencesMatchSelfContained=false --logger "trx;LogFileName=original-retry.trx" --logger "console;verbosity=normal" --results-directory $env:RESULTS
-
-      - name: "Original step 3: publish the single-file exe"
+      - name: "Publish single-file exe"
         id: publish
         continue-on-error: true
-        run: dotnet publish FolderVault_v2.4/src/FolderVault/FolderVault.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist
+        run: dotnet publish FolderVault_v2.4/src/FolderVault/FolderVault.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist 2>&1 | Tee-Object "$env:RESULTS\publish.log"; exit $LASTEXITCODE
 
       - name: "Review tests P1-P8"
         id: review
         continue-on-error: true
-        run: dotnet test review/FolderVault.ReviewTests/FolderVault.ReviewTests.csproj -c Release --logger "trx;LogFileName=review.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS
+        run: dotnet test review/FolderVault.ReviewTests/FolderVault.ReviewTests.csproj -c Release --logger "trx;LogFileName=review.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\review.log"; exit $LASTEXITCODE
+
+      - name: "Hardening tests (quick: T1, T2, T3, T5, T8)"
+        id: hardening
+        continue-on-error: true
+        run: dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --filter "Category!=Scale&Category!=WinFspSuite" --logger "trx;LogFileName=hardening.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening.log"; exit $LASTEXITCODE
 
       - name: Summary
         if: always()
         run: |
           $s = $env:GITHUB_STEP_SUMMARY
-          "## FolderVault off-PC test" | Out-File -Append $s
+          "## FolderVault Quick CI" | Out-File -Append $s
           "" | Out-File -Append $s
           "| Step | Result |" | Out-File -Append $s
           "|---|---|" | Out-File -Append $s
           "| Python source check | ${{ steps.spec.outcome }} |" | Out-File -Append $s
           "| Compile the app | ${{ steps.build.outcome }} |" | Out-File -Append $s
-          "| Original tests (as build.bat) | ${{ steps.orig.outcome }} |" | Out-File -Append $s
-          "| Original tests (reference check relaxed) | ${{ steps.orig_retry.outcome }} |" | Out-File -Append $s
+          "| Original tests | ${{ steps.orig.outcome }} |" | Out-File -Append $s
           "| Publish single-file exe | ${{ steps.publish.outcome }} |" | Out-File -Append $s
           "| Review tests P1-P8 | ${{ steps.review.outcome }} |" | Out-File -Append $s
+          "| Hardening tests (quick) | ${{ steps.hardening.outcome }} |" | Out-File -Append $s
           if (Test-Path dist\FolderVault.exe) { "" | Out-File -Append $s; "Published exe size: $([math]::Round((Get-Item dist\FolderVault.exe).Length/1MB,1)) MB" | Out-File -Append $s }
           if (Test-Path "$env:RESULTS\versions.txt") { "" | Out-File -Append $s; Get-Content "$env:RESULTS\versions.txt" | Out-File -Append $s }
 
@@ -102,8 +105,63 @@ jobs:
 
           if (Test-Path $env:REVIEW_REPORT) {
             "" | Out-File -Append $s
-            "### Review measurements" | Out-File -Append $s
+            "### Review measurements (P1-P8)" | Out-File -Append $s
             Get-Content $env:REVIEW_REPORT | Out-File -Append $s
+          }
+
+          $td = $env:HARDENING_TABLE_DIR
+          "" | Out-File -Append $s
+          "### T1 - Real Process Crashes (quick: 5 kills)" | Out-File -Append $s
+          "| Round | Kill Delay | Killed | Outcome | Status |" | Out-File -Append $s
+          "|---|---|---|---|---|" | Out-File -Append $s
+          if (Test-Path "$td\T1.rows.md") { Get-Content "$td\T1.rows.md" | Out-File -Append $s } else { "| - | - | - | No rows recorded | - |" | Out-File -Append $s }
+
+          "" | Out-File -Append $s
+          "### T2 - Real Save Patterns" | Out-File -Append $s
+          "| Pattern | Scope | Verification | Status |" | Out-File -Append $s
+          "|---|---|---|---|" | Out-File -Append $s
+          if (Test-Path "$td\T2.rows.md") { Get-Content "$td\T2.rows.md" | Out-File -Append $s } else { "| - | - | No rows recorded | - |" | Out-File -Append $s }
+
+          "" | Out-File -Append $s
+          "### T3 - Names, Paths and Renames" | Out-File -Append $s
+          "| Case | Operation | Outcome | Status |" | Out-File -Append $s
+          "|---|---|---|---|" | Out-File -Append $s
+          if (Test-Path "$td\T3.rows.md") { Get-Content "$td\T3.rows.md" | Out-File -Append $s } else { "| - | - | No rows recorded | - |" | Out-File -Append $s }
+
+          "" | Out-File -Append $s
+          "### T4 - Scale (full job only)" | Out-File -Append $s
+          "| Workload | Protect | Unlock | Live Write | Unprotect | Integrity |" | Out-File -Append $s
+          "|---|---|---|---|---|---|" | Out-File -Append $s
+          "| 50,000 small files / 10 GB mixed | Skipped in quick | - | - | - | Runs on workflow_dispatch (full) |" | Out-File -Append $s
+
+          "" | Out-File -Append $s
+          "### T5 - Corruption Fuzzing (quick: 20 cases/target)" | Out-File -Append $s
+          "| Artifact | Cases | Behavior | Status |" | Out-File -Append $s
+          "|---|---|---|---|" | Out-File -Append $s
+          if (Test-Path "$td\T5.rows.md") { Get-Content "$td\T5.rows.md" | Out-File -Append $s } else { "| - | - | No rows recorded | - |" | Out-File -Append $s }
+
+          "" | Out-File -Append $s
+          "### T6 - WinFsp Official Test Suite (full job only)" | Out-File -Append $s
+          "| Suite | Result | Exclusions | Status |" | Out-File -Append $s
+          "|---|---|---|---|" | Out-File -Append $s
+          "| winfsp-tests-x64.exe | Skipped in quick | - | Runs on workflow_dispatch (full) |" | Out-File -Append $s
+
+          "" | Out-File -Append $s
+          "### T7 - Stability Matrix (full job only)" | Out-File -Append $s
+          "| Suite / Scope | Runs | Flakes | Status |" | Out-File -Append $s
+          "|---|---|---|---|" | Out-File -Append $s
+          "| 3x repeat on windows-2022 + windows-2025 | Skipped in quick | - | Runs on workflow_dispatch (full) |" | Out-File -Append $s
+
+          "" | Out-File -Append $s
+          "### T8 - Password-Guessing Cost" | Out-File -Append $s
+          "| KDF | Avg Time | Memory | Est. Guesses/s |" | Out-File -Append $s
+          "|---|---|---|---|" | Out-File -Append $s
+          if (Test-Path "$td\T8.rows.md") { Get-Content "$td\T8.rows.md" | Out-File -Append $s } else { "| - | - | - | No rows recorded |" | Out-File -Append $s }
+
+          if (Test-Path $env:HARDENING_REPORT) {
+            "" | Out-File -Append $s
+            "### Hardening details" | Out-File -Append $s
+            Get-Content $env:HARDENING_REPORT | Out-File -Append $s
           }
 
           $warn = if (Test-Path "$env:RESULTS\build.log") { (Select-String -Path "$env:RESULTS\build.log" -Pattern "warning [A-Z]+[0-9]+" | ForEach-Object { $_.Line.Trim() } | Sort-Object -Unique) } else { @() }
@@ -115,5 +173,248 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: foldervault-test-results
+          name: foldervault-quick-results
           path: ${{ runner.temp }}\results
+
+      - name: Enforce pass/fail status
+        run: |
+          if ("${{ steps.spec.outcome }}" -ne "success" -or
+              "${{ steps.build.outcome }}" -ne "success" -or
+              "${{ steps.orig.outcome }}" -ne "success" -or
+              "${{ steps.publish.outcome }}" -ne "success" -or
+              "${{ steps.review.outcome }}" -ne "success" -or
+              "${{ steps.hardening.outcome }}" -ne "success") {
+            throw "One or more quick CI steps failed. See summary and uploaded logs."
+          }
+
+  full:
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      FV_TEST_MODE: "full"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set result paths
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\results\tables" | Out-Null
+          "RESULTS=$env:RUNNER_TEMP\results" | Out-File -Append $env:GITHUB_ENV
+          "REVIEW_REPORT=$env:RUNNER_TEMP\results\review-report.md" | Out-File -Append $env:GITHUB_ENV
+          "HARDENING_REPORT=$env:RUNNER_TEMP\results\hardening-report.md" | Out-File -Append $env:GITHUB_ENV
+          "HARDENING_TABLE_DIR=$env:RUNNER_TEMP\results\tables" | Out-File -Append $env:GITHUB_ENV
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install WinFsp & check disk space
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo winfsp/winfsp --pattern "winfsp-*.msi" --dir $env:RUNNER_TEMP
+          $msi = Get-ChildItem $env:RUNNER_TEMP -Filter "winfsp-*.msi" | Select-Object -First 1
+          Write-Host "Installing $($msi.Name)"
+          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$($msi.FullName)`" /qn INSTALLLEVEL=1000"
+          if ($p.ExitCode -ne 0) { throw "WinFsp install failed: $($p.ExitCode)" }
+          "OS: ${{ matrix.os }} | WinFsp installer: $($msi.Name)" | Out-File -Append "$env:RESULTS\versions.txt"
+          Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize | Out-String | Out-File -Append "$env:RESULTS\versions.txt"
+
+      - name: "Python source check & Build all projects"
+        id: build
+        continue-on-error: true
+        run: |
+          Push-Location FolderVault_v2.4
+          python tests/verify_v2_4_spec.py 2>&1 | Tee-Object "$env:RESULTS\spec.log"
+          $specExit = $LASTEXITCODE
+          Pop-Location
+          dotnet build FolderVault_v2.4/src/FolderVault/FolderVault.csproj -c Release -warnaserror- 2>&1 | Tee-Object "$env:RESULTS\build.log"
+          $b1 = $LASTEXITCODE
+          dotnet build FolderVault_v2.4/tests/FolderVault.Tests/FolderVault.Tests.csproj -c Release 2>&1 | Tee-Object -Append "$env:RESULTS\build.log"
+          $b2 = $LASTEXITCODE
+          dotnet build review/FolderVault.ReviewTests/FolderVault.ReviewTests.csproj -c Release 2>&1 | Tee-Object -Append "$env:RESULTS\build.log"
+          $b3 = $LASTEXITCODE
+          dotnet build review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release 2>&1 | Tee-Object -Append "$env:RESULTS\build.log"
+          $b4 = $LASTEXITCODE
+          dotnet publish FolderVault_v2.4/src/FolderVault/FolderVault.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist 2>&1 | Tee-Object "$env:RESULTS\publish.log"
+          $p1 = $LASTEXITCODE
+          if ($specExit -ne 0 -or $b1 -ne 0 -or $b2 -ne 0 -or $b3 -ne 0 -or $b4 -ne 0 -or $p1 -ne 0) { exit 1 }
+
+      - name: "T7 Stability: Run Original, Review & Hardening (non-Scale/WinFsp) 3 times"
+        id: stability
+        continue-on-error: true
+        run: |
+          $anyFailed = $false
+          for ($run = 1; $run -le 3; $run++) {
+            Write-Host "=== Stability Run $run of 3 ==="
+            if ($run -gt 1) {
+              $env:HARDENING_TABLE_DIR = ""
+              $env:REVIEW_REPORT = ""
+            }
+            dotnet test FolderVault_v2.4/tests/FolderVault.Tests/FolderVault.Tests.csproj -c Release --no-build --logger "trx;LogFileName=original-run$run.trx" --logger "console;verbosity=normal" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\original-run$run.log"
+            if ($LASTEXITCODE -ne 0) { $anyFailed = $true }
+
+            dotnet test review/FolderVault.ReviewTests/FolderVault.ReviewTests.csproj -c Release --no-build --logger "trx;LogFileName=review-run$run.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\review-run$run.log"
+            if ($LASTEXITCODE -ne 0) { $anyFailed = $true }
+
+            dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --no-build --filter "Category!=Scale&Category!=WinFspSuite" --logger "trx;LogFileName=hardening-run$run.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening-run$run.log"
+            if ($LASTEXITCODE -ne 0) { $anyFailed = $true }
+          }
+          if ($anyFailed) { exit 1 }
+
+      - name: "T4 Scale tests (50,000 files + 10 GB mixed folder)"
+        id: scale
+        continue-on-error: true
+        run: dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --no-build --filter "Category=Scale" --logger "trx;LogFileName=hardening-scale.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening-scale.log"; exit $LASTEXITCODE
+
+      - name: "T6 WinFsp official test suite"
+        id: winfsp_suite
+        continue-on-error: true
+        run: dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --no-build --filter "Category=WinFspSuite" --logger "trx;LogFileName=hardening-winfsp.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening-winfsp.log"; exit $LASTEXITCODE
+
+      - name: Summary
+        if: always()
+        run: |
+          $s = $env:GITHUB_STEP_SUMMARY
+          "## FolderVault Full CI (${{ matrix.os }})" | Out-File -Append $s
+          "" | Out-File -Append $s
+          "| Step | Result |" | Out-File -Append $s
+          "|---|---|" | Out-File -Append $s
+          "| Spec, Build & Publish | ${{ steps.build.outcome }} |" | Out-File -Append $s
+          "| T7 Stability (3x Original/Review/Hardening) | ${{ steps.stability.outcome }} |" | Out-File -Append $s
+          "| T4 Scale (50k files + 10 GB) | ${{ steps.scale.outcome }} |" | Out-File -Append $s
+          "| T6 WinFsp official test suite | ${{ steps.winfsp_suite.outcome }} |" | Out-File -Append $s
+          if (Test-Path dist\FolderVault.exe) { "" | Out-File -Append $s; "Published exe size: $([math]::Round((Get-Item dist\FolderVault.exe).Length/1MB,1)) MB" | Out-File -Append $s }
+          if (Test-Path "$env:RESULTS\versions.txt") { "" | Out-File -Append $s; Get-Content "$env:RESULTS\versions.txt" | Out-File -Append $s }
+
+          foreach ($trx in Get-ChildItem $env:RESULTS -Filter *.trx -Recurse -ErrorAction SilentlyContinue | Sort-Object Name) {
+            [xml]$t = Get-Content $trx.FullName
+            $c = $t.TestRun.ResultSummary.Counters
+            "" | Out-File -Append $s
+            "### $($trx.Name): $($c.passed) passed, $($c.failed) failed, $($c.total) total" | Out-File -Append $s
+            foreach ($r in $t.TestRun.Results.UnitTestResult) {
+              if ($r.outcome -ne "Passed") {
+                $msg = if ($r.Output.ErrorInfo.Message) { " - " + (($r.Output.ErrorInfo.Message -split "`n")[0]).Trim() } else { "" }
+                "- **$($r.outcome)** $($r.testName)$msg" | Out-File -Append $s
+              }
+            }
+          }
+
+          if (Test-Path "$env:RESULTS\review-report.md") {
+            "" | Out-File -Append $s
+            "### Review measurements (P1-P8)" | Out-File -Append $s
+            Get-Content "$env:RESULTS\review-report.md" | Out-File -Append $s
+          }
+
+          $td = "$env:RESULTS\tables"
+          "" | Out-File -Append $s
+          "### T1 - Real Process Crashes (full: 30 kills)" | Out-File -Append $s
+          "| Round | Kill Delay | Killed | Outcome | Status |" | Out-File -Append $s
+          "|---|---|---|---|---|" | Out-File -Append $s
+          if (Test-Path "$td\T1.rows.md") { Get-Content "$td\T1.rows.md" | Out-File -Append $s } else { "| - | - | - | No rows recorded | - |" | Out-File -Append $s }
+
+          "" | Out-File -Append $s
+          "### T2 - Real Save Patterns" | Out-File -Append $s
+          "| Pattern | Scope | Verification | Status |" | Out-File -Append $s
+          "|---|---|---|---|" | Out-File -Append $s
+          if (Test-Path "$td\T2.rows.md") { Get-Content "$td\T2.rows.md" | Out-File -Append $s } else { "| - | - | No rows recorded | - |" | Out-File -Append $s }
+
+          "" | Out-File -Append $s
+          "### T3 - Names, Paths and Renames" | Out-File -Append $s
+          "| Case | Operation | Outcome | Status |" | Out-File -Append $s
+          "|---|---|---|---|" | Out-File -Append $s
+          if (Test-Path "$td\T3.rows.md") { Get-Content "$td\T3.rows.md" | Out-File -Append $s } else { "| - | - | No rows recorded | - |" | Out-File -Append $s }
+
+          "" | Out-File -Append $s
+          "### T4 - Scale Benchmarks" | Out-File -Append $s
+          "| Workload | Protect | Unlock | Live Write | Unprotect | Integrity |" | Out-File -Append $s
+          "|---|---|---|---|---|---|" | Out-File -Append $s
+          if (Test-Path "$td\T4.rows.md") { Get-Content "$td\T4.rows.md" | Out-File -Append $s } else { "| - | - | - | - | - | No rows recorded |" | Out-File -Append $s }
+
+          "" | Out-File -Append $s
+          "### T5 - Corruption Fuzzing (full: 200 cases/target)" | Out-File -Append $s
+          "| Artifact | Cases | Behavior | Status |" | Out-File -Append $s
+          "|---|---|---|---|" | Out-File -Append $s
+          if (Test-Path "$td\T5.rows.md") { Get-Content "$td\T5.rows.md" | Out-File -Append $s } else { "| - | - | No rows recorded | - |" | Out-File -Append $s }
+
+          "" | Out-File -Append $s
+          "### T6 - WinFsp Official Test Suite" | Out-File -Append $s
+          "| Suite | Result | Exclusions | Status |" | Out-File -Append $s
+          "|---|---|---|---|" | Out-File -Append $s
+          if (Test-Path "$td\T6.rows.md") { Get-Content "$td\T6.rows.md" | Out-File -Append $s } else { "| - | - | No rows recorded | - |" | Out-File -Append $s }
+
+          "" | Out-File -Append $s
+          "### T7 - Stability Matrix (${{ matrix.os }}, 3 runs)" | Out-File -Append $s
+          "| Test | Run 1 | Run 2 | Run 3 | Stability |" | Out-File -Append $s
+          "|---|---|---|---|---|" | Out-File -Append $s
+          $byTest = @{}
+          foreach ($prefix in @("original", "review", "hardening")) {
+            for ($run = 1; $run -le 3; $run++) {
+              $trxFile = "$env:RESULTS\$prefix-run$run.trx"
+              if (Test-Path $trxFile) {
+                [xml]$xml = Get-Content $trxFile
+                foreach ($r in $xml.TestRun.Results.UnitTestResult) {
+                  $key = "$prefix::$($r.testName)"
+                  if (-not $byTest.ContainsKey($key)) { $byTest[$key] = @{} }
+                  $byTest[$key][$run] = $r.outcome
+                }
+              }
+            }
+          }
+          $flakes = 0
+          foreach ($k in ($byTest.Keys | Sort-Object)) {
+            $r1 = if ($byTest[$k].ContainsKey(1)) { $byTest[$k][1] } else { "Missing" }
+            $r2 = if ($byTest[$k].ContainsKey(2)) { $byTest[$k][2] } else { "Missing" }
+            $r3 = if ($byTest[$k].ContainsKey(3)) { $byTest[$k][3] } else { "Missing" }
+            $distinct = @($r1, $r2, $r3) | Select-Object -Unique
+            if ($distinct.Count -gt 1) {
+              $flakes++
+              "| ``$k`` | $r1 | $r2 | $r3 | **FLAKY** |" | Out-File -Append $s
+            }
+          }
+          if ($flakes -eq 0) {
+            "| All tests across Original, Review, Hardening | Pass/Consistent | Pass/Consistent | Pass/Consistent | 0 flaky tests |" | Out-File -Append $s
+          }
+
+          "" | Out-File -Append $s
+          "### T8 - Password-Guessing Cost" | Out-File -Append $s
+          "| KDF | Avg Time | Memory | Est. Guesses/s |" | Out-File -Append $s
+          "|---|---|---|---|" | Out-File -Append $s
+          if (Test-Path "$td\T8.rows.md") { Get-Content "$td\T8.rows.md" | Out-File -Append $s } else { "| - | - | - | No rows recorded |" | Out-File -Append $s }
+
+          if (Test-Path "$env:RESULTS\hardening-report.md") {
+            "" | Out-File -Append $s
+            "### Hardening details" | Out-File -Append $s
+            Get-Content "$env:RESULTS\hardening-report.md" | Out-File -Append $s
+          }
+
+          $warn = if (Test-Path "$env:RESULTS\build.log") { (Select-String -Path "$env:RESULTS\build.log" -Pattern "warning [A-Z]+[0-9]+" | ForEach-Object { $_.Line.Trim() } | Sort-Object -Unique) } else { @() }
+          "" | Out-File -Append $s
+          "### Compiler warnings ($(@($warn).Count))" | Out-File -Append $s
+          $warn | Select-Object -First 40 | ForEach-Object { "- ``$_``" } | Out-File -Append $s
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: foldervault-full-results-${{ matrix.os }}
+          path: ${{ runner.temp }}\results
+
+      - name: Enforce pass/fail status
+        run: |
+          if ("${{ steps.build.outcome }}" -ne "success" -or
+              "${{ steps.stability.outcome }}" -ne "success" -or
+              "${{ steps.scale.outcome }}" -ne "success" -or
+              "${{ steps.winfsp_suite.outcome }}" -ne "success") {
+            throw "One or more full CI steps failed on ${{ matrix.os }}. See summary and uploaded logs."
+          }
