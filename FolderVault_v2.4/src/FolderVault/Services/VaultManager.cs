@@ -452,6 +452,18 @@ public sealed class VaultManager : IDisposable
     ///   RecoveryQuarantine\, scans for matching .fv_pending_delete_* directories, and surfaces a
     ///   PendingRecoveryItem with full artifact detection.
     /// </summary>
+    private static bool SafeDirectoryExists(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        try { return Directory.Exists(path); } catch { return false; }
+    }
+
+    private static bool SafeFileExists(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        try { return File.Exists(path); } catch { return false; }
+    }
+
     public void RunStartupRecovery()
     {
         PendingRecoveries.Clear();
@@ -460,32 +472,80 @@ public sealed class VaultManager : IDisposable
 
         if (Directory.Exists(_transactionsRoot))
         {
-            foreach (string txnFile in Directory.EnumerateFiles(_transactionsRoot, "*.ptxn.json"))
+            IEnumerable<string> txnFiles;
+            try { txnFiles = Directory.EnumerateFiles(_transactionsRoot, "*.ptxn.json").ToList(); }
+            catch (Exception ex)
+            {
+                StartupWarnings.Add($"Could not enumerate recovery transactions: {ex.Message}");
+                txnFiles = Array.Empty<string>();
+            }
+
+            foreach (string txnFile in txnFiles)
             {
                 ProtectionTransactionRecord? txn = null;
                 try
                 {
                     byte[] raw = File.ReadAllBytes(txnFile);
                     if (raw.Length > 0)
-                        txn = JsonSerializer.Deserialize<ProtectionTransactionRecord>(raw);
-                }
-                catch
-                {
-                    txn = null;
-                }
+                    {
+                        try
+                        {
+                            txn = JsonSerializer.Deserialize<ProtectionTransactionRecord>(raw);
+                        }
+                        catch (JsonException)
+                        {
+                            txn = null;
+                        }
+                    }
 
-                if (txn == null || string.IsNullOrWhiteSpace(txn.VaultId) || string.IsNullOrWhiteSpace(txn.OriginalFolderPath))
-                {
-                    // v2.4 Issue #2: Preserve malformed/truncated journal in RecoveryQuarantine\ and scan artifacts!
-                    string inferredVaultId = InferVaultIdFromTransactionFilename(txnFile);
-                    if (!string.IsNullOrEmpty(inferredVaultId))
-                        activeTxnVaultIds.Add(inferredVaultId);
-                    HandleCorruptedTransactionJournal(txnFile, inferredVaultId);
-                    continue;
-                }
+                    if (txn == null || string.IsNullOrWhiteSpace(txn.VaultId) || string.IsNullOrWhiteSpace(txn.OriginalFolderPath))
+                    {
+                        // v2.4 Issue #2: Preserve malformed/truncated journal in RecoveryQuarantine\ and scan artifacts!
+                        string inferredVaultId = InferVaultIdFromTransactionFilename(txnFile);
+                        if (!string.IsNullOrEmpty(inferredVaultId))
+                            activeTxnVaultIds.Add(inferredVaultId);
+                        HandleCorruptedTransactionJournal(txnFile, inferredVaultId);
+                        continue;
+                    }
 
-                activeTxnVaultIds.Add(txn.VaultId);
-                RecoverProtectionTransaction(txn, txnFile);
+                    activeTxnVaultIds.Add(txn.VaultId);
+                    RecoverProtectionTransaction(txn, txnFile);
+                }
+                catch (Exception ex)
+                {
+                    string fallbackVaultId = !string.IsNullOrWhiteSpace(txn?.VaultId)
+                        ? txn.VaultId
+                        : InferVaultIdFromTransactionFilename(txnFile);
+                    if (!string.IsNullOrEmpty(fallbackVaultId))
+                        activeTxnVaultIds.Add(fallbackVaultId);
+
+                    string display = !string.IsNullOrWhiteSpace(txn?.DisplayName)
+                        ? txn.DisplayName
+                        : fallbackVaultId;
+
+                    PendingRecoveries.Add(new PendingRecoveryItem
+                    {
+                        Kind = PendingRecoveryKind.FailedStartupRecovery,
+                        VaultId = fallbackVaultId,
+                        DisplayName = string.IsNullOrEmpty(display) ? "Unknown Folder" : display,
+                        OriginalFolderPath = txn?.OriginalFolderPath ?? string.Empty,
+                        StagedDeletePath = txn?.StagedDeletePath ?? string.Empty,
+                        StubPath = txn?.StubPath ?? string.Empty,
+                        VaultStoreDir = txn?.VaultStoreDir ?? string.Empty,
+                        TransactionFilePath = txnFile,
+                        OriginalFolderExists = SafeDirectoryExists(txn?.OriginalFolderPath),
+                        StagedDeleteExists = SafeDirectoryExists(txn?.StagedDeletePath),
+                        LauncherExists = SafeFileExists(txn?.StubPath),
+                        VaultStoreExists = SafeDirectoryExists(txn?.VaultStoreDir),
+                        ErrorMessage = $"{ex.GetType().Name}: {ex.Message}",
+                        WarningMessage =
+                            $"Startup recovery failed for '{display}': {ex.Message}\n" +
+                            $"Transaction journal preserved at: {txnFile}\n" +
+                            $"Original path: {txn?.OriginalFolderPath ?? "(unknown)"}\n" +
+                            $"Staged path: {txn?.StagedDeletePath ?? "(unknown)"}\n" +
+                            $"Vault store: {txn?.VaultStoreDir ?? "(unknown)"}"
+                    });
+                }
             }
         }
 
@@ -497,7 +557,15 @@ public sealed class VaultManager : IDisposable
         // Recover orphaned vault stores not listed in settings.json and not owned by an active transaction
         if (Directory.Exists(_vaultsRoot))
         {
-            foreach (string dir in Directory.EnumerateDirectories(_vaultsRoot))
+            IEnumerable<string> vaultDirs;
+            try { vaultDirs = Directory.EnumerateDirectories(_vaultsRoot).ToList(); }
+            catch (Exception ex)
+            {
+                StartupWarnings.Add($"Could not enumerate vault stores: {ex.Message}");
+                vaultDirs = Array.Empty<string>();
+            }
+
+            foreach (string dir in vaultDirs)
             {
                 string vaultId = Path.GetFileName(dir);
                 if (activeTxnVaultIds.Contains(vaultId))
@@ -505,7 +573,24 @@ public sealed class VaultManager : IDisposable
                 if (Settings.RegisteredVaultIds.Contains(vaultId, StringComparer.OrdinalIgnoreCase))
                     continue;
 
-                RecoverOrphanedVaultStore(dir, vaultId);
+                try
+                {
+                    RecoverOrphanedVaultStore(dir, vaultId);
+                }
+                catch (Exception ex)
+                {
+                    PendingRecoveries.Add(new PendingRecoveryItem
+                    {
+                        Kind = PendingRecoveryKind.FailedStartupRecovery,
+                        VaultId = vaultId,
+                        DisplayName = vaultId,
+                        VaultStoreDir = dir,
+                        VaultStoreExists = SafeDirectoryExists(dir),
+                        ErrorMessage = $"{ex.GetType().Name}: {ex.Message}",
+                        WarningMessage =
+                            $"Startup recovery failed for vault store '{dir}': {ex.Message}"
+                    });
+                }
             }
         }
 
@@ -528,7 +613,20 @@ public sealed class VaultManager : IDisposable
                 if (!File.Exists(stubPath) && !Directory.Exists(meta.OriginalFolderPath))
                     WriteStubPointer(meta);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                PendingRecoveries.Add(new PendingRecoveryItem
+                {
+                    Kind = PendingRecoveryKind.FailedStartupRecovery,
+                    VaultId = vaultId,
+                    DisplayName = vaultId,
+                    VaultStoreDir = dir,
+                    VaultStoreExists = SafeDirectoryExists(dir),
+                    ErrorMessage = $"{ex.GetType().Name}: {ex.Message}",
+                    WarningMessage =
+                        $"Startup check failed for registered vault '{vaultId}' at '{dir}': {ex.Message}"
+                });
+            }
         }
     }
 

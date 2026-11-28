@@ -157,6 +157,45 @@ public partial class MainWindow : Window
                         MessageBoxImage.Warning);
                 }
             }
+            else if (item.Kind == PendingRecoveryKind.FailedStartupRecovery)
+            {
+                string summary =
+                    $"{item.WarningMessage}\n\n" +
+                    $"Error: {item.ErrorMessage}\n" +
+                    $"Original path exists: {item.OriginalFolderExists} ({item.OriginalFolderPath})\n" +
+                    $"Staged folder exists: {item.StagedDeleteExists} ({item.StagedDeletePath})\n" +
+                    $"Transaction journal exists: {!string.IsNullOrWhiteSpace(item.TransactionFilePath) && System.IO.File.Exists(item.TransactionFilePath)} ({item.TransactionFilePath})\n" +
+                    $"Encrypted vault exists: {item.VaultStoreExists} ({item.VaultStoreDir})";
+
+                if (item.StagedDeleteExists && !item.OriginalFolderExists)
+                {
+                    var retry = System.Windows.MessageBox.Show(
+                        this,
+                        summary + "\n\nClose any apps locking files in the staged folder, then click Yes to retry restoring the staged folder to its original path, or No to leave everything untouched for now.",
+                        "Startup Recovery Paused — Retry Restore?",
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Warning,
+                        MessageBoxResult.No);
+
+                    if (retry == MessageBoxResult.Yes)
+                    {
+                        try { _vaultManager.RestoreStagedFolderFromRecovery(item); }
+                        catch (Exception ex)
+                        {
+                            System.Windows.MessageBox.Show(this, ex.Message, "Restore Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                        }
+                    }
+                }
+                else
+                {
+                    System.Windows.MessageBox.Show(
+                        this,
+                        summary,
+                        "Startup Recovery Error — Preserved Safely",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
+            }
         }
     }
 

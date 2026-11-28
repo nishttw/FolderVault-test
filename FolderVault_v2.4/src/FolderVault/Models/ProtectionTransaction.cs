@@ -24,7 +24,13 @@ public enum PendingRecoveryKind
     /// The corrupted journal is preserved in RecoveryQuarantine\ and any matching .fv_pending_delete_*
     /// directory is NEVER auto-deleted.
     /// </summary>
-    CorruptedTransactionJournal
+    CorruptedTransactionJournal,
+
+    /// <summary>
+    /// Startup recovery hit an error (such as an in-use file blocking Directory.Move).
+    /// The transaction journal and all files were preserved untouched.
+    /// </summary>
+    FailedStartupRecovery
 }
 
 public sealed class ProtectionTransactionRecord
@@ -62,6 +68,7 @@ public sealed class PendingRecoveryItem
     public bool LauncherExists { get; init; }
     public bool VaultStoreExists { get; init; }
 
+    public string ErrorMessage { get; init; } = string.Empty;
     public string WarningMessage { get; init; } = string.Empty;
 }
 
