@@ -123,9 +123,71 @@ public sealed class VaultManager : IDisposable
     public int GetTotalOpenFileHandleCount()
         => _mountManager.GetMountedVaultIds().Sum(id => _mountManager.GetOpenFileHandleCount(id));
 
-    private static void PrecheckSourceFilesAccessible(string folderPath)
+    private static (List<string> Directories, List<string> Files) CollectSourceTreeWithoutFollowingReparsePoints(string folderPath)
     {
-        foreach (string file in Directory.EnumerateFiles(folderPath, "*", SearchOption.AllDirectories))
+        string rootFull = Path.GetFullPath(folderPath);
+        string rootPrefix = rootFull.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                            + Path.DirectorySeparatorChar;
+        var reparsePoints = new List<string>();
+        var directories = new List<string>();
+        var files = new List<string>();
+
+        if ((File.GetAttributes(rootFull) & FileAttributes.ReparsePoint) != 0)
+        {
+            reparsePoints.Add(rootFull);
+        }
+        else
+        {
+            var enumOpts = new EnumerationOptions
+            {
+                RecurseSubdirectories = false,
+                AttributesToSkip = 0
+            };
+            var pending = new Queue<string>();
+            pending.Enqueue(rootFull);
+
+            while (pending.Count > 0)
+            {
+                string current = pending.Dequeue();
+                var di = new DirectoryInfo(current);
+                foreach (FileSystemInfo entry in di.EnumerateFileSystemInfos("*", enumOpts))
+                {
+                    string full = Path.GetFullPath(entry.FullName);
+                    if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                    {
+                        reparsePoints.Add(full);
+                        continue;
+                    }
+
+                    if (!full.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException($"Refusing to traverse path outside '{rootFull}': '{full}'.");
+
+                    if ((entry.Attributes & FileAttributes.Directory) != 0)
+                    {
+                        directories.Add(full);
+                        pending.Enqueue(full);
+                    }
+                    else
+                    {
+                        files.Add(full);
+                    }
+                }
+            }
+        }
+
+        if (reparsePoints.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "Cannot protect folder because it contains junctions or symbolic links (reparse points), which are not supported: " +
+                string.Join(", ", reparsePoints));
+        }
+
+        return (directories, files);
+    }
+
+    private static void PrecheckSourceFilesAccessible(IEnumerable<string> files)
+    {
+        foreach (string file in files)
         {
             try
             {
@@ -167,7 +229,8 @@ public sealed class VaultManager : IDisposable
         if (string.IsNullOrWhiteSpace(displayName))
             throw new InvalidOperationException("Cannot protect a drive root directory. Select a folder instead.");
 
-        PrecheckSourceFilesAccessible(folderPath);
+        var (_, precheckFiles) = CollectSourceTreeWithoutFollowingReparsePoints(folderPath);
+        PrecheckSourceFilesAccessible(precheckFiles);
 
         string vaultId = Guid.NewGuid().ToString("N");
         string vaultStoreDir = GetVaultStoreDir(vaultId);
@@ -225,7 +288,9 @@ public sealed class VaultManager : IDisposable
                     ChangeTimeUtcFileTime = now
                 };
 
-                foreach (string dir in Directory.EnumerateDirectories(folderPath, "*", SearchOption.AllDirectories))
+                var (sourceDirs, sourceFiles) = CollectSourceTreeWithoutFollowingReparsePoints(folderPath);
+
+                foreach (string dir in sourceDirs)
                 {
                     string rel = "\\" + Path.GetRelativePath(folderPath, dir).Replace('/', '\\');
                     var di = new DirectoryInfo(dir);
@@ -245,7 +310,7 @@ public sealed class VaultManager : IDisposable
                 byte[] copyBuf = new byte[ChunkedFileStore.PlaintextChunkSize];
                 try
                 {
-                    foreach (string file in Directory.EnumerateFiles(folderPath, "*", SearchOption.AllDirectories))
+                    foreach (string file in sourceFiles)
                     {
                         string rel = "\\" + Path.GetRelativePath(folderPath, file).Replace('/', '\\');
                         var fi = new FileInfo(file);

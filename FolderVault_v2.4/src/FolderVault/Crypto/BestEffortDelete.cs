@@ -14,21 +14,58 @@ namespace FolderVault.Crypto;
 /// </summary>
 public static class BestEffortDelete
 {
-    public static void DeleteFile(string path, bool bestEffortOverwriteForHdd = true)
+    private static bool IsPathInsideRoot(string candidatePath, string rootDirectory)
     {
-        if (!File.Exists(path))
+        string rootFull = Path.GetFullPath(rootDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        string candidateFull = Path.GetFullPath(candidatePath);
+        return candidateFull.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static void DeleteFile(string path, bool bestEffortOverwriteForHdd = true, string? requiredRootDirectory = null)
+    {
+        string fullPath = Path.GetFullPath(path);
+        if (requiredRootDirectory != null && !IsPathInsideRoot(fullPath, requiredRootDirectory))
+            throw new UnauthorizedAccessException($"Refusing to delete path outside staged folder: '{fullPath}'.");
+
+        FileAttributes attrs;
+        try
+        {
+            attrs = File.GetAttributes(fullPath);
+        }
+        catch (FileNotFoundException)
+        {
+            return;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return;
+        }
+
+        // Never follow or overwrite through a junction/symlink; delete only the link itself.
+        if ((attrs & FileAttributes.ReparsePoint) != 0)
+        {
+            if ((attrs & FileAttributes.Directory) != 0)
+                Directory.Delete(fullPath, recursive: false);
+            else
+                File.Delete(fullPath);
+            return;
+        }
+
+        if ((attrs & FileAttributes.Directory) != 0 || !File.Exists(fullPath))
             return;
 
         try
         {
-            File.SetAttributes(path, FileAttributes.Normal);
+            File.SetAttributes(fullPath, FileAttributes.Normal);
 
             if (bestEffortOverwriteForHdd)
             {
-                long length = new FileInfo(path).Length;
+                long length = new FileInfo(fullPath).Length;
                 if (length > 0)
                 {
-                    using var fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None);
+                    using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Write, FileShare.None);
                     byte[] buffer = new byte[65536];
                     long remaining = length;
                     while (remaining > 0)
@@ -42,48 +79,132 @@ public static class BestEffortDelete
                 }
             }
 
-            string dir = Path.GetDirectoryName(path) ?? string.Empty;
+            string dir = Path.GetDirectoryName(fullPath) ?? string.Empty;
             string scrubbedPath = Path.Combine(dir, Guid.NewGuid().ToString("N") + ".del");
+            if (requiredRootDirectory != null && !IsPathInsideRoot(scrubbedPath, requiredRootDirectory))
+            {
+                File.Delete(fullPath);
+                return;
+            }
+
             try
             {
-                File.Move(path, scrubbedPath, overwrite: true);
+                File.Move(fullPath, scrubbedPath, overwrite: true);
                 File.Delete(scrubbedPath);
             }
             catch
             {
-                File.Delete(path);
+                File.Delete(fullPath);
             }
         }
         catch
         {
-            if (File.Exists(path))
-                File.Delete(path);
+            if (File.Exists(fullPath) && (File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) == 0)
+                File.Delete(fullPath);
         }
     }
 
     public static void DeleteDirectoryRecursive(string directoryPath, bool bestEffortOverwriteForHdd = true)
     {
-        if (!Directory.Exists(directoryPath))
-            return;
-
-        foreach (string file in Directory.EnumerateFiles(directoryPath, "*", SearchOption.AllDirectories))
+        string rootFull = Path.GetFullPath(directoryPath);
+        FileAttributes rootAttrs;
+        try
         {
-            DeleteFile(file, bestEffortOverwriteForHdd);
+            rootAttrs = File.GetAttributes(rootFull);
+        }
+        catch (FileNotFoundException)
+        {
+            return;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return;
         }
 
-        var dirs = Directory.EnumerateDirectories(directoryPath, "*", SearchOption.AllDirectories)
-                            .OrderByDescending(d => d.Length)
-                            .ToList();
-        foreach (string sub in dirs)
+        if ((rootAttrs & FileAttributes.ReparsePoint) != 0)
         {
+            if ((rootAttrs & FileAttributes.Directory) != 0)
+                Directory.Delete(rootFull, recursive: false);
+            else
+                File.Delete(rootFull);
+            return;
+        }
+
+        if ((rootAttrs & FileAttributes.Directory) == 0)
+        {
+            DeleteFile(rootFull, bestEffortOverwriteForHdd);
+            return;
+        }
+
+        var subdirs = new List<string>();
+        var pending = new Stack<string>();
+        pending.Push(rootFull);
+
+        var enumOpts = new EnumerationOptions
+        {
+            RecurseSubdirectories = false,
+            AttributesToSkip = 0
+        };
+
+        while (pending.Count > 0)
+        {
+            string current = pending.Pop();
+            var di = new DirectoryInfo(current);
+            foreach (FileSystemInfo entry in di.EnumerateFileSystemInfos("*", enumOpts))
+            {
+                string entryFull = Path.GetFullPath(entry.FullName);
+                if (!IsPathInsideRoot(entryFull, rootFull))
+                    continue;
+
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    try
+                    {
+                        if ((entry.Attributes & FileAttributes.Directory) != 0)
+                            Directory.Delete(entryFull, recursive: false);
+                        else
+                            File.Delete(entryFull);
+                    }
+                    catch { }
+                    continue;
+                }
+
+                if ((entry.Attributes & FileAttributes.Directory) != 0)
+                {
+                    subdirs.Add(entryFull);
+                    pending.Push(entryFull);
+                }
+                else
+                {
+                    DeleteFile(entryFull, bestEffortOverwriteForHdd, requiredRootDirectory: rootFull);
+                }
+            }
+        }
+
+        subdirs.Sort((a, b) => b.Length.CompareTo(a.Length));
+        foreach (string sub in subdirs)
+        {
+            if (!IsPathInsideRoot(sub, rootFull))
+                continue;
             try
             {
-                File.SetAttributes(sub, FileAttributes.Normal);
+                FileAttributes subAttrs = File.GetAttributes(sub);
+                if ((subAttrs & FileAttributes.ReparsePoint) == 0)
+                    File.SetAttributes(sub, FileAttributes.Normal);
                 Directory.Delete(sub, recursive: false);
             }
             catch { }
         }
 
-        Directory.Delete(directoryPath, recursive: true);
+        try
+        {
+            File.SetAttributes(rootFull, FileAttributes.Normal);
+            Directory.Delete(rootFull, recursive: false);
+        }
+        catch
+        {
+            if (Directory.Exists(rootFull))
+                Directory.Delete(rootFull, recursive: false);
+        }
     }
 }
