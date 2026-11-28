@@ -1,0 +1,1383 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Security;
+using System.Security.Cryptography;
+using System.Text.Json;
+using FolderVault.Crypto;
+using FolderVault.FileSystem;
+using FolderVault.Models;
+
+namespace FolderVault.Services;
+
+public enum LockAttemptResult
+{
+    Locked,
+    BlockedByOpenHandles,
+    NotFound
+}
+
+/// <summary>
+/// Hardened v2.4 VaultManager:
+/// - Issue #1 Fix: NEVER deletes a staged plaintext directory during startup recovery based on file
+///   presence or size alone. Post-commit cleanup requires explicit user password entry and FULL
+///   cryptographic verification (vault.meta unwrap, AES-256-GCM manifest.enc authentication, every
+///   referenced FVB2 blob's 64-byte HMAC header, expected logical length, and every 64 KiB AES-256-GCM
+///   chunk) via CompletePendingPostCommitRecoveryAsync().
+/// - Issue #2 Fix: NEVER silently deletes malformed or truncated .ptxn.json transaction journals.
+///   Preserves them in RecoveryQuarantine\, scans for matching .fv_pending_delete_* directories,
+///   inspects all 4 artifacts (original path, staged path, launcher, vault store), surfaces a
+///   PendingRecoveryItem, and never auto-deletes ambiguous staged directories.
+/// </summary>
+public sealed class VaultManager : IDisposable
+{
+    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
+
+    private readonly string _appDataRoot;
+    private readonly string _vaultsRoot;
+    private readonly string _archivesRoot;
+    private readonly string _transactionsRoot;
+    private readonly string _recoveryQuarantineRoot;
+    private readonly string _settingsPath;
+    private readonly IReadOnlyList<string> _recoverySearchRoots;
+    private readonly VaultMountManager _mountManager;
+    private readonly InactivityMonitor? _inactivityMonitor;
+
+    public AppSettings Settings { get; private set; }
+    public ObservableCollection<VaultViewModel> Vaults { get; } = new();
+    public ObservableCollection<PendingRecoveryItem> PendingRecoveries { get; } = new();
+
+    public string RecoveryQuarantineRoot => _recoveryQuarantineRoot;
+
+    public event Action<string>? StatusMessage;
+
+    public VaultManager(
+        string? customAppDataRoot = null,
+        bool enableInactivityTimer = true,
+        IEnumerable<string>? additionalRecoverySearchRoots = null)
+    {
+        _appDataRoot = customAppDataRoot ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "FolderVault");
+        _vaultsRoot = Path.Combine(_appDataRoot, "Vaults");
+        _archivesRoot = Path.Combine(_appDataRoot, "Archives");
+        _transactionsRoot = Path.Combine(_appDataRoot, "Transactions");
+        _recoveryQuarantineRoot = Path.Combine(_appDataRoot, "RecoveryQuarantine");
+        _settingsPath = Path.Combine(_appDataRoot, "settings.json");
+
+        var searchRoots = new List<string>();
+        if (additionalRecoverySearchRoots != null)
+            searchRoots.AddRange(additionalRecoverySearchRoots.Where(Directory.Exists));
+        else
+        {
+            string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            if (Directory.Exists(desktop)) searchRoots.Add(desktop);
+            if (Directory.Exists(docs)) searchRoots.Add(docs);
+        }
+        _recoverySearchRoots = searchRoots;
+
+        Directory.CreateDirectory(_vaultsRoot);
+        Directory.CreateDirectory(_archivesRoot);
+        Directory.CreateDirectory(_transactionsRoot);
+        Directory.CreateDirectory(_recoveryQuarantineRoot);
+        Settings = LoadSettings();
+        _mountManager = new VaultMountManager();
+
+        RunStartupRecovery();
+        LoadRegisteredVaults();
+
+        if (enableInactivityTimer)
+        {
+            _inactivityMonitor = new InactivityMonitor(
+                () => Settings.AutoLockMinutes,
+                CheckAutoLock);
+        }
+    }
+
+    public string GetStubPath(string originalFolderPath)
+        => originalFolderPath.TrimEnd('\\') + ShellIntegration.Extension;
+
+    public string GetVaultStoreDir(string vaultId)
+        => Path.Combine(_vaultsRoot, vaultId);
+
+    public string GetTransactionPath(string vaultId)
+        => Path.Combine(_transactionsRoot, vaultId + ".ptxn.json");
+
+    public static bool IsInsideOneDrive(string folderPath)
+    {
+        string full = Path.GetFullPath(folderPath);
+        foreach (string envVar in new[] { "OneDrive", "OneDriveConsumer", "OneDriveCommercial" })
+        {
+            string? oneDriveRoot = Environment.GetEnvironmentVariable(envVar);
+            if (!string.IsNullOrWhiteSpace(oneDriveRoot) &&
+                full.StartsWith(Path.GetFullPath(oneDriveRoot), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return full.Contains("\\OneDrive\\", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public int GetOpenFileHandleCount(string vaultId) => _mountManager.GetOpenFileHandleCount(vaultId);
+
+    public int GetTotalOpenFileHandleCount()
+        => _mountManager.GetMountedVaultIds().Sum(id => _mountManager.GetOpenFileHandleCount(id));
+
+    private static void PrecheckSourceFilesAccessible(string folderPath)
+    {
+        foreach (string file in Directory.EnumerateFiles(folderPath, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                using var fs = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException ex)
+            {
+                throw new IOException(
+                    $"Cannot protect folder because '{Path.GetFileName(file)}' is currently open in another application. Close all open files in this folder and try again.",
+                    ex);
+            }
+        }
+    }
+
+    public async Task<VaultViewModel> ProtectFolderAsync(string folderPath, SecureString password)
+    {
+        byte[] pwBytes = MemoryHardening.SecureStringToUtf8Bytes(password);
+        try { return await ProtectFolderAsync(folderPath, pwBytes); }
+        finally { CryptographicOperations.ZeroMemory(pwBytes); }
+    }
+
+    public async Task<VaultViewModel> ProtectFolderAsync(
+        string folderPath,
+        byte[] passwordUtf8,
+        Action<string>? injectFailureBeforeVerification = null,
+        Action? injectFailureBeforeLauncherCommit = null,
+        ProtectionTransactionPhase? simulatePowerLossAfterPhase = null)
+    {
+        folderPath = Path.GetFullPath(folderPath.TrimEnd('\\'));
+        if (!Directory.Exists(folderPath))
+            throw new DirectoryNotFoundException($"Folder not found: {folderPath}");
+
+        VaultMountManager.EnsureNtfsVolume(folderPath);
+
+        if (Vaults.Any(v => v.OriginalFolderPath.Equals(folderPath, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("This folder is already protected by FolderVault.");
+
+        string displayName = Path.GetFileName(folderPath);
+        if (string.IsNullOrWhiteSpace(displayName))
+            throw new InvalidOperationException("Cannot protect a drive root directory. Select a folder instead.");
+
+        PrecheckSourceFilesAccessible(folderPath);
+
+        string vaultId = Guid.NewGuid().ToString("N");
+        string vaultStoreDir = GetVaultStoreDir(vaultId);
+        string blobsDir = Path.Combine(vaultStoreDir, "blobs");
+        string stagedDeleteDir = folderPath + $".fv_pending_delete_{vaultId}";
+        string stubPath = GetStubPath(folderPath);
+        Directory.CreateDirectory(blobsDir);
+
+        var txn = new ProtectionTransactionRecord
+        {
+            VaultId = vaultId,
+            DisplayName = displayName,
+            OriginalFolderPath = folderPath,
+            StagedDeletePath = stagedDeleteDir,
+            StubPath = stubPath,
+            VaultStoreDir = vaultStoreDir,
+            Phase = ProtectionTransactionPhase.Encrypting,
+            StartedUtc = DateTime.UtcNow,
+            UpdatedUtc = DateTime.UtcNow
+        };
+        SaveTransactionAtomic(txn);
+
+        var metadata = new VaultMetadata
+        {
+            FormatVersion = 2,
+            VaultId = vaultId,
+            DisplayName = displayName,
+            OriginalFolderPath = folderPath,
+            CreatedUtc = DateTime.UtcNow
+        };
+
+        byte[] masterKey = await Task.Run(() => VaultCrypto.CreateWrappedMasterKey(passwordUtf8, metadata));
+        byte[] manifestKey = VaultCrypto.DeriveManifestKey(masterKey, vaultId);
+        byte[] contentRootKey = VaultCrypto.DeriveContentRootKey(masterKey, vaultId);
+
+        var expectedHashes = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        bool renamedToStage = false;
+        bool settingsCommitted = false;
+
+        try
+        {
+            await Task.Run(() =>
+            {
+                var manifest = new VaultManifest();
+                long now = DateTime.UtcNow.ToFileTimeUtc();
+                manifest.Entries["\\"] = new VaultEntry
+                {
+                    VirtualPath = "\\",
+                    IsDirectory = true,
+                    FileIndex = 1,
+                    FileAttributes = (uint)FileAttributes.Directory,
+                    CreationTimeUtcFileTime = now,
+                    LastAccessTimeUtcFileTime = now,
+                    LastWriteTimeUtcFileTime = now,
+                    ChangeTimeUtcFileTime = now
+                };
+
+                foreach (string dir in Directory.EnumerateDirectories(folderPath, "*", SearchOption.AllDirectories))
+                {
+                    string rel = "\\" + Path.GetRelativePath(folderPath, dir).Replace('/', '\\');
+                    var di = new DirectoryInfo(dir);
+                    manifest.Entries[rel] = new VaultEntry
+                    {
+                        VirtualPath = rel,
+                        IsDirectory = true,
+                        FileIndex = manifest.AllocateFileIndex(),
+                        FileAttributes = (uint)di.Attributes | (uint)FileAttributes.Directory,
+                        CreationTimeUtcFileTime = di.CreationTimeUtc.ToFileTimeUtc(),
+                        LastAccessTimeUtcFileTime = di.LastAccessTimeUtc.ToFileTimeUtc(),
+                        LastWriteTimeUtcFileTime = di.LastWriteTimeUtc.ToFileTimeUtc(),
+                        ChangeTimeUtcFileTime = di.LastWriteTimeUtc.ToFileTimeUtc()
+                    };
+                }
+
+                byte[] copyBuf = new byte[ChunkedFileStore.PlaintextChunkSize];
+                try
+                {
+                    foreach (string file in Directory.EnumerateFiles(folderPath, "*", SearchOption.AllDirectories))
+                    {
+                        string rel = "\\" + Path.GetRelativePath(folderPath, file).Replace('/', '\\');
+                        var fi = new FileInfo(file);
+                        Guid blobId = Guid.NewGuid();
+                        string blobPath = Path.Combine(blobsDir, blobId.ToString("N") + ".fvb");
+
+                        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        using (var store = ChunkedFileStore.CreateNew(blobPath, blobId, contentRootKey))
+                        using (var src = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        {
+                            long offset = 0;
+                            int read;
+                            while ((read = src.Read(copyBuf, 0, copyBuf.Length)) > 0)
+                            {
+                                sha.AppendData(copyBuf, 0, read);
+                                store.Write(offset, copyBuf.AsSpan(0, read));
+                                offset += read;
+                            }
+                            store.Flush();
+                        }
+
+                        expectedHashes[rel] = sha.GetHashAndReset();
+
+                        manifest.Entries[rel] = new VaultEntry
+                        {
+                            VirtualPath = rel,
+                            IsDirectory = false,
+                            BlobId = blobId,
+                            FileIndex = manifest.AllocateFileIndex(),
+                            PlaintextSize = fi.Length,
+                            FileAttributes = (uint)(fi.Attributes & ~FileAttributes.Directory),
+                            CreationTimeUtcFileTime = fi.CreationTimeUtc.ToFileTimeUtc(),
+                            LastAccessTimeUtcFileTime = fi.LastAccessTimeUtc.ToFileTimeUtc(),
+                            LastWriteTimeUtcFileTime = fi.LastWriteTimeUtc.ToFileTimeUtc(),
+                            ChangeTimeUtcFileTime = fi.LastWriteTimeUtc.ToFileTimeUtc()
+                        };
+                    }
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(copyBuf);
+                }
+
+                VaultCrypto.SaveEncryptedManifest(Path.Combine(vaultStoreDir, "manifest.enc"), manifest, manifestKey, vaultId);
+                SaveVaultMetadataAtomic(vaultStoreDir, metadata);
+
+                if (simulatePowerLossAfterPhase == ProtectionTransactionPhase.Encrypting)
+                    throw new SimulatedPowerLossException(ProtectionTransactionPhase.Encrypting);
+
+                injectFailureBeforeVerification?.Invoke(vaultStoreDir);
+
+                VerifyVaultIntegrityFromDisk(vaultStoreDir, passwordUtf8, expectedHashes);
+                AdvanceTransactionPhase(txn, ProtectionTransactionPhase.Verified);
+                if (simulatePowerLossAfterPhase == ProtectionTransactionPhase.Verified)
+                    throw new SimulatedPowerLossException(ProtectionTransactionPhase.Verified);
+
+                Directory.Move(folderPath, stagedDeleteDir);
+                renamedToStage = true;
+                AdvanceTransactionPhase(txn, ProtectionTransactionPhase.RenamedToStage);
+                if (simulatePowerLossAfterPhase == ProtectionTransactionPhase.RenamedToStage)
+                    throw new SimulatedPowerLossException(ProtectionTransactionPhase.RenamedToStage);
+
+                injectFailureBeforeLauncherCommit?.Invoke();
+
+                WriteStubPointer(metadata);
+                AdvanceTransactionPhase(txn, ProtectionTransactionPhase.LauncherWritten);
+                if (simulatePowerLossAfterPhase == ProtectionTransactionPhase.LauncherWritten)
+                    throw new SimulatedPowerLossException(ProtectionTransactionPhase.LauncherWritten);
+
+                Settings.RegisteredVaultIds.Add(vaultId);
+                SaveSettings();
+                settingsCommitted = true;
+                AdvanceTransactionPhase(txn, ProtectionTransactionPhase.SettingsCommitted);
+                if (simulatePowerLossAfterPhase == ProtectionTransactionPhase.SettingsCommitted)
+                    throw new SimulatedPowerLossException(ProtectionTransactionPhase.SettingsCommitted);
+
+                BestEffortDelete.DeleteDirectoryRecursive(stagedDeleteDir, Settings.BestEffortOverwriteOnHdd);
+                AdvanceTransactionPhase(txn, ProtectionTransactionPhase.Completed);
+                DeleteTransactionFile(vaultId);
+            });
+        }
+        catch (SimulatedPowerLossException)
+        {
+            throw;
+        }
+        catch
+        {
+            if (!settingsCommitted)
+            {
+                Settings.RegisteredVaultIds.Remove(vaultId);
+                try { if (File.Exists(stubPath)) File.Delete(stubPath); } catch { }
+                if (renamedToStage && Directory.Exists(stagedDeleteDir) && !Directory.Exists(folderPath))
+                {
+                    try { Directory.Move(stagedDeleteDir, folderPath); } catch { }
+                }
+
+                QuarantineVaultStore(vaultStoreDir, $"failed_protect_{vaultId}");
+                DeleteTransactionFile(vaultId);
+            }
+            throw;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(masterKey);
+            CryptographicOperations.ZeroMemory(manifestKey);
+            CryptographicOperations.ZeroMemory(contentRootKey);
+        }
+
+        var vm = new VaultViewModel
+        {
+            VaultId = vaultId,
+            DisplayName = displayName,
+            OriginalFolderPath = folderPath,
+            VaultStoreDirectory = vaultStoreDir,
+            CreatedUtc = metadata.CreatedUtc,
+            IsUnlocked = false
+        };
+        Vaults.Add(vm);
+        StatusMessage?.Invoke($"Protected & verified '{displayName}' ({expectedHashes.Count} files).");
+        return vm;
+    }
+
+    /// <summary>
+    /// Startup transaction & orphan recovery (v2.4):
+    /// - NEVER deletes a staged plaintext directory without full cryptographic verification.
+    /// - NEVER silently deletes a malformed or truncated .ptxn.json journal; preserves it in
+    ///   RecoveryQuarantine\, scans for matching .fv_pending_delete_* directories, and surfaces a
+    ///   PendingRecoveryItem with full artifact detection.
+    /// </summary>
+    public void RunStartupRecovery()
+    {
+        PendingRecoveries.Clear();
+        var activeTxnVaultIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (Directory.Exists(_transactionsRoot))
+        {
+            foreach (string txnFile in Directory.EnumerateFiles(_transactionsRoot, "*.ptxn.json"))
+            {
+                ProtectionTransactionRecord? txn = null;
+                try
+                {
+                    byte[] raw = File.ReadAllBytes(txnFile);
+                    if (raw.Length > 0)
+                        txn = JsonSerializer.Deserialize<ProtectionTransactionRecord>(raw);
+                }
+                catch
+                {
+                    txn = null;
+                }
+
+                if (txn == null || string.IsNullOrWhiteSpace(txn.VaultId) || string.IsNullOrWhiteSpace(txn.OriginalFolderPath))
+                {
+                    // v2.4 Issue #2: Preserve malformed/truncated journal in RecoveryQuarantine\ and scan artifacts!
+                    string inferredVaultId = InferVaultIdFromTransactionFilename(txnFile);
+                    if (!string.IsNullOrEmpty(inferredVaultId))
+                        activeTxnVaultIds.Add(inferredVaultId);
+                    HandleCorruptedTransactionJournal(txnFile, inferredVaultId);
+                    continue;
+                }
+
+                activeTxnVaultIds.Add(txn.VaultId);
+                RecoverProtectionTransaction(txn, txnFile);
+            }
+        }
+
+        // Recover orphaned vault stores not listed in settings.json and not owned by an active transaction
+        if (Directory.Exists(_vaultsRoot))
+        {
+            foreach (string dir in Directory.EnumerateDirectories(_vaultsRoot))
+            {
+                string vaultId = Path.GetFileName(dir);
+                if (activeTxnVaultIds.Contains(vaultId))
+                    continue;
+                if (Settings.RegisteredVaultIds.Contains(vaultId, StringComparer.OrdinalIgnoreCase))
+                    continue;
+
+                RecoverOrphanedVaultStore(dir, vaultId);
+            }
+        }
+
+        // Standard recovery for registered vaults (vault.meta.bak + missing .fvault stubs)
+        foreach (string vaultId in Settings.RegisteredVaultIds.ToList())
+        {
+            if (_mountManager.IsMounted(vaultId))
+                continue;
+
+            string dir = GetVaultStoreDir(vaultId);
+            if (!Directory.Exists(dir)) continue;
+
+            try
+            {
+                var meta = LoadVaultMetadataWithRecovery(dir);
+                string metaTmp = Path.Combine(dir, "vault.meta.tmp");
+                if (File.Exists(metaTmp)) File.Delete(metaTmp);
+
+                string stubPath = GetStubPath(meta.OriginalFolderPath);
+                if (!File.Exists(stubPath) && !Directory.Exists(meta.OriginalFolderPath))
+                    WriteStubPointer(meta);
+            }
+            catch { }
+        }
+    }
+
+    private void RecoverProtectionTransaction(ProtectionTransactionRecord txn, string txnFile)
+    {
+        switch (txn.Phase)
+        {
+            case ProtectionTransactionPhase.Completed:
+                try { File.Delete(txnFile); } catch { }
+                break;
+
+            case ProtectionTransactionPhase.Encrypting:
+            case ProtectionTransactionPhase.Verified:
+            case ProtectionTransactionPhase.RenamedToStage:
+            case ProtectionTransactionPhase.LauncherWritten:
+                // Safe non-destructive rollback: restore staged folder -> OriginalFolderPath, preserve encrypted artifacts
+                try { if (File.Exists(txn.StubPath)) File.Delete(txn.StubPath); } catch { }
+
+                if (Directory.Exists(txn.StagedDeletePath) && !Directory.Exists(txn.OriginalFolderPath))
+                    Directory.Move(txn.StagedDeletePath, txn.OriginalFolderPath);
+
+                if (Settings.RegisteredVaultIds.RemoveAll(id => id.Equals(txn.VaultId, StringComparison.OrdinalIgnoreCase)) > 0)
+                    SaveSettings();
+
+                QuarantineVaultStore(txn.VaultStoreDir, $"recovered_precommit_{txn.Phase}_{txn.VaultId}");
+                try { File.Delete(txnFile); } catch { }
+                break;
+
+            case ProtectionTransactionPhase.SettingsCommitted:
+                // v2.4 Issue #1: NEVER delete StagedDeletePath automatically during startup!
+                // Full cryptographic verification requires the user's password.
+                if (!Directory.Exists(txn.StagedDeletePath))
+                {
+                    // Staged plaintext is already gone; simply clean up completed journal
+                    try { File.Delete(txnFile); } catch { }
+                    break;
+                }
+
+                PendingRecoveries.Add(new PendingRecoveryItem
+                {
+                    Kind = PendingRecoveryKind.PendingPostCommitVerification,
+                    VaultId = txn.VaultId,
+                    DisplayName = txn.DisplayName,
+                    OriginalFolderPath = txn.OriginalFolderPath,
+                    StagedDeletePath = txn.StagedDeletePath,
+                    StubPath = txn.StubPath,
+                    VaultStoreDir = txn.VaultStoreDir,
+                    TransactionFilePath = txnFile,
+                    OriginalFolderExists = Directory.Exists(txn.OriginalFolderPath),
+                    StagedDeleteExists = Directory.Exists(txn.StagedDeletePath),
+                    LauncherExists = File.Exists(txn.StubPath),
+                    VaultStoreExists = Directory.Exists(txn.VaultStoreDir),
+                    WarningMessage =
+                        $"Protection of '{txn.DisplayName}' was interrupted after committing settings. " +
+                        "The staged original plaintext folder has been preserved safely. Enter your password to run full " +
+                        "cryptographic verification of the encrypted vault before removing the staged copy, or roll back to restore the original folder."
+                });
+                break;
+        }
+    }
+
+    /// <summary>
+    /// v2.4 Issue #1: Performs FULL cryptographic verification of a SettingsCommitted vault
+    /// (vault.meta unwrap, AES-256-GCM manifest.enc authentication, every referenced FVB2 blob's
+    /// 64-byte HMAC header, expected logical length, and every 64 KiB AES-256-GCM chunk)
+    /// BEFORE deleting StagedDeletePath. If ANY check fails, StagedDeletePath is preserved untouched!
+    /// </summary>
+    public async Task<bool> CompletePendingPostCommitRecoveryAsync(PendingRecoveryItem item, SecureString password)
+    {
+        byte[] pwBytes = MemoryHardening.SecureStringToUtf8Bytes(password);
+        try { return await CompletePendingPostCommitRecoveryAsync(item, pwBytes); }
+        finally { CryptographicOperations.ZeroMemory(pwBytes); }
+    }
+
+    public async Task<bool> CompletePendingPostCommitRecoveryAsync(PendingRecoveryItem item, byte[] passwordUtf8)
+    {
+        if (item.Kind != PendingRecoveryKind.PendingPostCommitVerification)
+            throw new InvalidOperationException("Item is not a PendingPostCommitVerification recovery.");
+
+        // Throws CryptographicException / InvalidDataException / FileNotFoundException on ANY corruption;
+        // returns false on wrong password. In ALL failure cases, StagedDeletePath is NEVER deleted!
+        bool verified = await Task.Run(() => VerifyCommittedVaultCryptographically(item.VaultStoreDir, passwordUtf8));
+        if (!verified)
+            return false;
+
+        // 100% cryptographically verified! Safe to ensure registration, launcher, and remove staged plaintext.
+        var meta = LoadVaultMetadataWithRecovery(item.VaultStoreDir);
+        if (!Settings.RegisteredVaultIds.Contains(meta.VaultId, StringComparison.OrdinalIgnoreCase))
+        {
+            Settings.RegisteredVaultIds.Add(meta.VaultId);
+            SaveSettings();
+        }
+
+        if (!File.Exists(item.StubPath))
+            WriteStubPointer(meta);
+
+        if (Directory.Exists(item.StagedDeletePath))
+            BestEffortDelete.DeleteDirectoryRecursive(item.StagedDeletePath, Settings.BestEffortOverwriteOnHdd);
+
+        try { if (File.Exists(item.TransactionFilePath)) File.Delete(item.TransactionFilePath); } catch { }
+        PendingRecoveries.Remove(item);
+        LoadRegisteredVaults();
+        StatusMessage?.Invoke($"Verified '{item.DisplayName}' cryptographically and cleaned up staged folder.");
+        return true;
+    }
+
+    /// <summary>
+    /// Full cryptographic verification of a vault on disk (no presence/size shortcuts!):
+    /// 1. Loads & validates vault.meta (with .bak fallback) and enforces KDF bounds.
+    /// 2. Unwraps MasterKey with passwordUtf8 (verifies AES-256-GCM tag + AAD).
+    /// 3. Authenticates & decrypts manifest.enc via AES-256-GCM (with manifest.enc.bak fallback).
+    /// 4. Opens EVERY referenced .fvb blob, verifies 64-byte FVB2 HMAC header + exact expectedManifestLength,
+    ///    and decrypts/authenticates EVERY 64 KiB AES-256-GCM chunk from offset 0 to LogicalLength.
+    /// </summary>
+    public static bool VerifyCommittedVaultCryptographically(string vaultStoreDir, byte[] passwordUtf8)
+    {
+        if (!Directory.Exists(vaultStoreDir))
+            throw new DirectoryNotFoundException($"Vault store directory missing: {vaultStoreDir}");
+
+        VaultMetadata diskMeta = LoadVaultMetadataWithRecovery(vaultStoreDir);
+        byte[]? masterKey = VaultCrypto.TryUnwrapMasterKey(passwordUtf8, diskMeta);
+        if (masterKey == null)
+            return false; // Wrong password or tampered vault.meta AAD
+
+        byte[] manifestKey = VaultCrypto.DeriveManifestKey(masterKey, diskMeta.VaultId);
+        byte[] contentRootKey = VaultCrypto.DeriveContentRootKey(masterKey, diskMeta.VaultId);
+        byte[] buf = new byte[ChunkedFileStore.PlaintextChunkSize];
+
+        try
+        {
+            string manifestPath = Path.Combine(vaultStoreDir, "manifest.enc");
+            if (!File.Exists(manifestPath) && !File.Exists(manifestPath + ".bak"))
+                throw new FileNotFoundException("Both manifest.enc and manifest.enc.bak are missing.", manifestPath);
+
+            VaultManifest manifest = VaultCrypto.LoadEncryptedManifest(manifestPath, manifestKey, diskMeta.VaultId);
+
+            foreach (var entry in manifest.Entries.Values.Where(e => !e.IsDirectory))
+            {
+                string blobPath = Path.Combine(vaultStoreDir, "blobs", entry.BlobId.ToString("N") + ".fvb");
+                if (!File.Exists(blobPath))
+                    throw new FileNotFoundException($"Encrypted blob missing for '{entry.VirtualPath}'.", blobPath);
+
+                // Verifies FVB2 64-byte HMAC header + physical size + exact manifest PlaintextSize
+                using var store = ChunkedFileStore.OpenExisting(
+                    blobPath,
+                    entry.BlobId,
+                    contentRootKey,
+                    expectedManifestLength: entry.PlaintextSize,
+                    keepWalOnRecovery: true);
+
+                // Decrypt and authenticate EVERY 64 KiB AES-256-GCM chunk in the blob
+                long offset = 0;
+                while (offset < store.LogicalLength)
+                {
+                    int n = store.Read(offset, buf);
+                    if (n <= 0)
+                        throw new CryptographicException($"Unexpected EOF while verifying '{entry.VirtualPath}' at offset {offset}.");
+                    offset += n;
+                }
+
+                if (offset != entry.PlaintextSize)
+                    throw new CryptographicException($"Verified byte count ({offset}) did not match manifest size ({entry.PlaintextSize}) for '{entry.VirtualPath}'.");
+            }
+
+            return true;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(buf);
+            CryptographicOperations.ZeroMemory(masterKey);
+            CryptographicOperations.ZeroMemory(manifestKey);
+            CryptographicOperations.ZeroMemory(contentRootKey);
+        }
+    }
+
+    /// <summary>
+    /// Safe non-destructive rollback for either a PendingPostCommitVerification (if verification failed)
+    /// or a CorruptedTransactionJournal recovery: moves StagedDeletePath back to OriginalFolderPath
+    /// and quarantines (never deletes) the encrypted vault store.
+    /// </summary>
+    public void RestoreStagedFolderFromRecovery(PendingRecoveryItem item)
+    {
+        if (string.IsNullOrWhiteSpace(item.StagedDeletePath) || !Directory.Exists(item.StagedDeletePath))
+            throw new DirectoryNotFoundException($"Staged folder not found: {item.StagedDeletePath}");
+
+        string targetOriginal = item.OriginalFolderPath;
+        if (string.IsNullOrWhiteSpace(targetOriginal))
+        {
+            // Derive original folder path by stripping ".fv_pending_delete_<vaultId>" suffix
+            int marker = item.StagedDeletePath.IndexOf(".fv_pending_delete_", StringComparison.OrdinalIgnoreCase);
+            if (marker <= 0)
+                throw new InvalidOperationException("Cannot determine original folder path from staged folder name.");
+            targetOriginal = item.StagedDeletePath[..marker];
+        }
+
+        if (Directory.Exists(targetOriginal))
+            throw new IOException($"Cannot restore staged folder because '{targetOriginal}' already exists.");
+
+        if (!string.IsNullOrWhiteSpace(item.StubPath) && File.Exists(item.StubPath))
+            File.Delete(item.StubPath);
+
+        Directory.Move(item.StagedDeletePath, targetOriginal);
+
+        if (!string.IsNullOrWhiteSpace(item.VaultId) &&
+            Settings.RegisteredVaultIds.RemoveAll(id => id.Equals(item.VaultId, StringComparison.OrdinalIgnoreCase)) > 0)
+        {
+            SaveSettings();
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.VaultStoreDir) && Directory.Exists(item.VaultStoreDir))
+            QuarantineVaultStore(item.VaultStoreDir, $"rolled_back_recovery_{item.VaultId}");
+
+        if (!string.IsNullOrWhiteSpace(item.TransactionFilePath) && File.Exists(item.TransactionFilePath))
+            try { File.Delete(item.TransactionFilePath); } catch { }
+
+        PendingRecoveries.Remove(item);
+        LoadRegisteredVaults();
+        StatusMessage?.Invoke($"Restored original folder safely to '{targetOriginal}'.");
+    }
+
+    /// <summary>
+    /// v2.4 Issue #2: Quarantines malformed/truncated .ptxn.json (NEVER deletes it), scans for
+    /// matching .fv_pending_delete_<vaultId> directories, inspects all 4 artifacts, and adds a
+    /// PendingRecoveryItem without deleting any staged directory.
+    /// </summary>
+    private void HandleCorruptedTransactionJournal(string txnFile, string inferredVaultId)
+    {
+        string fileName = Path.GetFileName(txnFile);
+        string quarantinePath = Path.Combine(
+            _recoveryQuarantineRoot,
+            $"{fileName}_{DateTime.UtcNow:yyyyMMddHHmmssfff}.corrupt.json");
+
+        try
+        {
+            Directory.CreateDirectory(_recoveryQuarantineRoot);
+            File.Move(txnFile, quarantinePath, overwrite: true);
+        }
+        catch
+        {
+            quarantinePath = txnFile;
+        }
+
+        string vaultStoreDir = string.IsNullOrEmpty(inferredVaultId) ? string.Empty : GetVaultStoreDir(inferredVaultId);
+        bool vaultStoreExists = !string.IsNullOrEmpty(vaultStoreDir) && Directory.Exists(vaultStoreDir);
+
+        string originalPath = string.Empty;
+        string displayName = inferredVaultId;
+        if (vaultStoreExists)
+        {
+            try
+            {
+                var meta = LoadVaultMetadataWithRecovery(vaultStoreDir);
+                originalPath = meta.OriginalFolderPath;
+                displayName = meta.DisplayName;
+            }
+            catch { }
+        }
+
+        // Scan for matching .fv_pending_delete_<vaultId> directory
+        string detectedStagedPath = FindMatchingStagedDirectory(inferredVaultId, originalPath);
+        if (string.IsNullOrEmpty(originalPath) && !string.IsNullOrEmpty(detectedStagedPath))
+        {
+            int marker = detectedStagedPath.IndexOf(".fv_pending_delete_", StringComparison.OrdinalIgnoreCase);
+            if (marker > 0)
+            {
+                originalPath = detectedStagedPath[..marker];
+                displayName = Path.GetFileName(originalPath);
+            }
+        }
+
+        string stubPath = string.IsNullOrEmpty(originalPath) ? string.Empty : GetStubPath(originalPath);
+
+        PendingRecoveries.Add(new PendingRecoveryItem
+        {
+            Kind = PendingRecoveryKind.CorruptedTransactionJournal,
+            VaultId = inferredVaultId,
+            DisplayName = string.IsNullOrEmpty(displayName) ? "Unknown Folder" : displayName,
+            OriginalFolderPath = originalPath,
+            StagedDeletePath = detectedStagedPath,
+            StubPath = stubPath,
+            VaultStoreDir = vaultStoreDir,
+            QuarantinedJournalPath = quarantinePath,
+            OriginalFolderExists = !string.IsNullOrEmpty(originalPath) && Directory.Exists(originalPath),
+            StagedDeleteExists = !string.IsNullOrEmpty(detectedStagedPath) && Directory.Exists(detectedStagedPath),
+            LauncherExists = !string.IsNullOrEmpty(stubPath) && File.Exists(stubPath),
+            VaultStoreExists = vaultStoreExists,
+            WarningMessage =
+                $"A corrupted protection transaction journal was quarantined to '{quarantinePath}'. " +
+                "No staged folders or encrypted vaults were deleted. Review the detected paths and restore your staged folder if needed."
+        });
+    }
+
+    private string FindMatchingStagedDirectory(string vaultId, string originalPath)
+    {
+        if (string.IsNullOrWhiteSpace(vaultId))
+            return string.Empty;
+
+        string pattern = $"*.fv_pending_delete_{vaultId}";
+        var candidateParents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(originalPath))
+        {
+            string? parent = Path.GetDirectoryName(originalPath);
+            if (!string.IsNullOrWhiteSpace(parent) && Directory.Exists(parent))
+                candidateParents.Add(parent);
+        }
+
+        foreach (string root in _recoverySearchRoots)
+        {
+            if (Directory.Exists(root))
+                candidateParents.Add(root);
+        }
+
+        foreach (string parent in candidateParents)
+        {
+            try
+            {
+                string? match = Directory.EnumerateDirectories(parent, pattern, SearchOption.TopDirectoryOnly).FirstOrDefault();
+                if (!string.IsNullOrEmpty(match))
+                    return match;
+            }
+            catch { }
+        }
+
+        return string.Empty;
+    }
+
+    private static string InferVaultIdFromTransactionFilename(string txnFile)
+    {
+        string name = Path.GetFileName(txnFile);
+        const string suffix = ".ptxn.json";
+        return name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
+            ? name[..^suffix.Length]
+            : Path.GetFileNameWithoutExtension(name);
+    }
+
+    private void RecoverOrphanedVaultStore(string vaultStoreDir, string vaultId)
+    {
+        try
+        {
+            var meta = LoadVaultMetadataWithRecovery(vaultStoreDir);
+            string manifestPath = Path.Combine(vaultStoreDir, "manifest.enc");
+            string manifestBak = manifestPath + ".bak";
+            bool hasManifest = File.Exists(manifestPath) || File.Exists(manifestBak);
+
+            if (hasManifest && !Directory.Exists(meta.OriginalFolderPath))
+            {
+                Settings.RegisteredVaultIds.Add(meta.VaultId);
+                SaveSettings();
+                string stubPath = GetStubPath(meta.OriginalFolderPath);
+                if (!File.Exists(stubPath))
+                    WriteStubPointer(meta);
+                return;
+            }
+        }
+        catch { }
+
+        QuarantineVaultStore(vaultStoreDir, $"orphan_vault_{vaultId}");
+    }
+
+    private void QuarantineVaultStore(string vaultStoreDir, string prefix)
+    {
+        if (!Directory.Exists(vaultStoreDir)) return;
+        string quarantinePath = Path.Combine(_archivesRoot, $"{prefix}_{DateTime.UtcNow:yyyyMMddHHmmssfff}");
+        try { Directory.Move(vaultStoreDir, quarantinePath); } catch { }
+    }
+
+    private void AdvanceTransactionPhase(ProtectionTransactionRecord txn, ProtectionTransactionPhase nextPhase)
+    {
+        txn.Phase = nextPhase;
+        txn.UpdatedUtc = DateTime.UtcNow;
+        SaveTransactionAtomic(txn);
+    }
+
+    private void SaveTransactionAtomic(ProtectionTransactionRecord txn)
+    {
+        string path = GetTransactionPath(txn.VaultId);
+        string tmp = path + ".tmp";
+        WriteAllBytesFlushed(tmp, JsonSerializer.SerializeToUtf8Bytes(txn, JsonOpts));
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    private void DeleteTransactionFile(string vaultId)
+    {
+        string path = GetTransactionPath(vaultId);
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
+    }
+
+    private static void VerifyVaultIntegrityFromDisk(
+        string vaultStoreDir,
+        byte[] passwordUtf8,
+        Dictionary<string, byte[]> expectedHashes)
+    {
+        VaultMetadata diskMeta = LoadVaultMetadataWithRecovery(vaultStoreDir);
+        byte[]? verifiedMk = VaultCrypto.TryUnwrapMasterKey(passwordUtf8, diskMeta);
+        if (verifiedMk == null)
+            throw new CryptographicException("Independent verification failed: unable to unwrap Master Key from disk.");
+
+        byte[] verifiedManifestKey = VaultCrypto.DeriveManifestKey(verifiedMk, diskMeta.VaultId);
+        byte[] verifiedContentKey = VaultCrypto.DeriveContentRootKey(verifiedMk, diskMeta.VaultId);
+        byte[] buf = new byte[ChunkedFileStore.PlaintextChunkSize];
+
+        try
+        {
+            var manifest = VaultCrypto.LoadEncryptedManifest(
+                Path.Combine(vaultStoreDir, "manifest.enc"),
+                verifiedManifestKey,
+                diskMeta.VaultId);
+
+            int verifiedFiles = 0;
+            foreach (var entry in manifest.Entries.Values.Where(e => !e.IsDirectory))
+            {
+                string blobPath = Path.Combine(vaultStoreDir, "blobs", entry.BlobId.ToString("N") + ".fvb");
+                using var store = ChunkedFileStore.OpenExisting(blobPath, entry.BlobId, verifiedContentKey, entry.PlaintextSize);
+                using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+                long offset = 0;
+                while (offset < store.LogicalLength)
+                {
+                    int n = store.Read(offset, buf);
+                    if (n <= 0) break;
+                    sha.AppendData(buf, 0, n);
+                    offset += n;
+                }
+
+                byte[] actualHash = sha.GetHashAndReset();
+                if (!expectedHashes.TryGetValue(entry.VirtualPath, out byte[]? expected) ||
+                    !CryptographicOperations.FixedTimeEquals(actualHash, expected))
+                {
+                    throw new CryptographicException($"Independent SHA-256 verification failed for '{entry.VirtualPath}'.");
+                }
+                verifiedFiles++;
+            }
+
+            if (verifiedFiles != expectedHashes.Count)
+                throw new CryptographicException($"Verification file-count mismatch ({verifiedFiles} vs {expectedHashes.Count}).");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(buf);
+            CryptographicOperations.ZeroMemory(verifiedMk);
+            CryptographicOperations.ZeroMemory(verifiedManifestKey);
+            CryptographicOperations.ZeroMemory(verifiedContentKey);
+        }
+    }
+
+    public async Task<bool> UnlockVaultAsync(
+        string vaultId,
+        SecureString password,
+        bool openInExplorer = true,
+        string? confirmedRelocatedFolderPath = null)
+    {
+        byte[] pwBytes = MemoryHardening.SecureStringToUtf8Bytes(password);
+        try { return await UnlockVaultAsync(vaultId, pwBytes, openInExplorer, confirmedRelocatedFolderPath); }
+        finally { CryptographicOperations.ZeroMemory(pwBytes); }
+    }
+
+    public async Task<bool> UnlockVaultAsync(
+        string vaultId,
+        byte[] passwordUtf8,
+        bool openInExplorer = true,
+        string? confirmedRelocatedFolderPath = null)
+    {
+        var vm = Vaults.FirstOrDefault(v => v.VaultId == vaultId)
+                 ?? throw new InvalidOperationException("Protected folder not found in registry.");
+
+        if (vm.IsUnlocked)
+        {
+            if (openInExplorer) OpenFolderInExplorer(vm.OriginalFolderPath);
+            return true;
+        }
+
+        if (!VaultMountManager.IsWinFspInstalled(out _))
+        {
+            throw new InvalidOperationException(
+                "WinFsp is not installed. Please install WinFsp from https://winfsp.dev/rel/ to mount protected folders.");
+        }
+
+        VaultMetadata metadata = LoadVaultMetadataWithRecovery(vm.VaultStoreDirectory);
+        byte[]? masterKey = await Task.Run(() => VaultCrypto.TryUnwrapMasterKey(passwordUtf8, metadata));
+        if (masterKey == null)
+            return false;
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(confirmedRelocatedFolderPath))
+            {
+                string newPath = Path.GetFullPath(confirmedRelocatedFolderPath.TrimEnd('\\'));
+                VaultMountManager.EnsureNtfsVolume(newPath);
+                if (!newPath.Equals(metadata.OriginalFolderPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    metadata.OriginalFolderPath = newPath;
+                    metadata.DisplayName = Path.GetFileName(newPath);
+                    await Task.Run(() =>
+                    {
+                        VaultCrypto.WrapMasterKey(passwordUtf8, masterKey, metadata);
+                        SaveVaultMetadataAtomic(vm.VaultStoreDirectory, metadata);
+                    });
+                    vm.OriginalFolderPath = metadata.OriginalFolderPath;
+                    vm.DisplayName = metadata.DisplayName;
+                }
+            }
+
+            string stubPath = GetStubPath(vm.OriginalFolderPath);
+            bool stubRemoved = false;
+            try
+            {
+                if (File.Exists(stubPath))
+                {
+                    File.Delete(stubPath);
+                    stubRemoved = true;
+                }
+
+                _mountManager.MountVault(
+                    vm.VaultId,
+                    vm.DisplayName,
+                    vm.VaultStoreDirectory,
+                    vm.OriginalFolderPath,
+                    masterKey);
+
+                vm.IsUnlocked = true;
+                vm.UnlockedAtUtc = DateTime.UtcNow;
+                StatusMessage?.Invoke($"Unlocked '{vm.DisplayName}'.");
+
+                if (openInExplorer)
+                    OpenFolderInExplorer(vm.OriginalFolderPath);
+
+                return true;
+            }
+            catch
+            {
+                if (stubRemoved && !File.Exists(stubPath))
+                {
+                    try { WriteStubPointer(metadata); } catch { }
+                }
+                throw;
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(masterKey);
+        }
+    }
+
+    public VaultViewModel? ResolveStubFile(string stubPath, out string? relocatedFolderPath)
+    {
+        relocatedFolderPath = null;
+        if (!File.Exists(stubPath))
+            return null;
+
+        try
+        {
+            string fullStubPath = Path.GetFullPath(stubPath);
+            var stub = JsonSerializer.Deserialize<VaultStubPointer>(File.ReadAllText(fullStubPath));
+            if (stub == null || string.IsNullOrWhiteSpace(stub.VaultId))
+                return null;
+
+            var vm = Vaults.FirstOrDefault(v => v.VaultId.Equals(stub.VaultId, StringComparison.OrdinalIgnoreCase));
+            if (vm == null) return null;
+
+            string derivedFolderPath = Path.ChangeExtension(fullStubPath, null);
+            if (!vm.OriginalFolderPath.Equals(derivedFolderPath, StringComparison.OrdinalIgnoreCase))
+                relocatedFolderPath = derivedFolderPath;
+
+            return vm;
+        }
+        catch { return null; }
+    }
+
+    public LockAttemptResult TryLockVault(string vaultId, bool force, out int openFileHandles)
+    {
+        openFileHandles = 0;
+        var vm = Vaults.FirstOrDefault(v => v.VaultId == vaultId);
+        if (vm == null) return LockAttemptResult.NotFound;
+        if (!vm.IsUnlocked) return LockAttemptResult.Locked;
+
+        _mountManager.FlushVault(vaultId);
+        openFileHandles = _mountManager.GetOpenFileHandleCount(vaultId);
+        if (openFileHandles > 0 && !force)
+            return LockAttemptResult.BlockedByOpenHandles;
+
+        _mountManager.UnmountVault(vaultId);
+
+        if (Directory.Exists(vm.VaultStoreDirectory))
+        {
+            var metadata = LoadVaultMetadataWithRecovery(vm.VaultStoreDirectory);
+            WriteStubPointer(metadata);
+        }
+
+        vm.IsUnlocked = false;
+        vm.UnlockedAtUtc = null;
+        StatusMessage?.Invoke($"Locked '{vm.DisplayName}'.");
+        return LockAttemptResult.Locked;
+    }
+
+    public void ForceLockAllVaults()
+    {
+        foreach (var vm in Vaults.Where(v => v.IsUnlocked).ToList())
+            TryLockVault(vm.VaultId, force: true, out _);
+    }
+
+    public async Task<bool> ChangePasswordAsync(string vaultId, SecureString currentPassword, SecureString newPassword)
+    {
+        byte[] curBytes = MemoryHardening.SecureStringToUtf8Bytes(currentPassword);
+        byte[] newBytes = MemoryHardening.SecureStringToUtf8Bytes(newPassword);
+        try { return await ChangePasswordAsync(vaultId, curBytes, newBytes); }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(curBytes);
+            CryptographicOperations.ZeroMemory(newBytes);
+        }
+    }
+
+    public async Task<bool> ChangePasswordAsync(string vaultId, byte[] currentPasswordUtf8, byte[] newPasswordUtf8)
+    {
+        var vm = Vaults.FirstOrDefault(v => v.VaultId == vaultId)
+                 ?? throw new InvalidOperationException("Protected folder not found.");
+
+        VaultMetadata metadata = LoadVaultMetadataWithRecovery(vm.VaultStoreDirectory);
+        byte[]? masterKey = await Task.Run(() => VaultCrypto.TryUnwrapMasterKey(currentPasswordUtf8, metadata));
+        if (masterKey == null)
+            return false;
+
+        try
+        {
+            await Task.Run(() =>
+            {
+                VaultCrypto.WrapMasterKey(newPasswordUtf8, masterKey, metadata);
+                SaveVaultMetadataAtomic(vm.VaultStoreDirectory, metadata, syncBackupToNewCommitted: true);
+            });
+
+            StatusMessage?.Invoke($"Password updated for '{vm.DisplayName}' (previous password revoked).");
+            return true;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(masterKey);
+        }
+    }
+
+    public async Task<(bool Success, string? ArchivedBackupPath)> UnprotectVaultAsync(string vaultId, SecureString password)
+    {
+        byte[] pwBytes = MemoryHardening.SecureStringToUtf8Bytes(password);
+        try { return await UnprotectVaultAsync(vaultId, pwBytes); }
+        finally { CryptographicOperations.ZeroMemory(pwBytes); }
+    }
+
+    public async Task<(bool Success, string? ArchivedBackupPath)> UnprotectVaultAsync(string vaultId, byte[] passwordUtf8)
+    {
+        var vm = Vaults.FirstOrDefault(v => v.VaultId == vaultId)
+                 ?? throw new InvalidOperationException("Protected folder not found.");
+
+        if (vm.IsUnlocked)
+        {
+            var lockRes = TryLockVault(vaultId, force: false, out int handles);
+            if (lockRes == LockAttemptResult.BlockedByOpenHandles)
+                throw new IOException($"Cannot remove protection while {handles} file(s) are still open in '{vm.DisplayName}'. Close them first.");
+        }
+
+        VaultMetadata metadata = LoadVaultMetadataWithRecovery(vm.VaultStoreDirectory);
+        byte[]? masterKey = await Task.Run(() => VaultCrypto.TryUnwrapMasterKey(passwordUtf8, metadata));
+        if (masterKey == null)
+            return (false, null);
+
+        byte[] manifestKey = VaultCrypto.DeriveManifestKey(masterKey, vaultId);
+        byte[] contentRootKey = VaultCrypto.DeriveContentRootKey(masterKey, vaultId);
+        string stagingDir = vm.OriginalFolderPath + $".restoring_{Guid.NewGuid():N}";
+        string stagingRootFull = Path.GetFullPath(stagingDir).TrimEnd('\\') + Path.DirectorySeparatorChar;
+        string archiveDir = Path.Combine(_archivesRoot, $"{vm.DisplayName}_{vaultId}_{DateTime.UtcNow:yyyyMMddHHmmss}");
+
+        try
+        {
+            await Task.Run(() =>
+            {
+                var manifest = VaultCrypto.LoadEncryptedManifest(
+                    Path.Combine(vm.VaultStoreDirectory, "manifest.enc"),
+                    manifestKey,
+                    vaultId);
+
+                Directory.CreateDirectory(stagingDir);
+
+                foreach (var dirEntry in manifest.Entries.Values
+                             .Where(e => e.IsDirectory && e.VirtualPath != "\\")
+                             .OrderBy(e => e.VirtualPath.Length))
+                {
+                    Directory.CreateDirectory(ResolveSafeStagingPath(stagingDir, stagingRootFull, dirEntry.VirtualPath));
+                }
+
+                byte[] buf = new byte[ChunkedFileStore.PlaintextChunkSize];
+                try
+                {
+                    foreach (var fileEntry in manifest.Entries.Values.Where(e => !e.IsDirectory))
+                    {
+                        string target = ResolveSafeStagingPath(stagingDir, stagingRootFull, fileEntry.VirtualPath);
+                        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                        string blobPath = Path.Combine(vm.VaultStoreDirectory, "blobs", fileEntry.BlobId.ToString("N") + ".fvb");
+
+                        using var store = ChunkedFileStore.OpenExisting(blobPath, fileEntry.BlobId, contentRootKey, fileEntry.PlaintextSize);
+                        using var dest = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None);
+                        long offset = 0;
+                        while (offset < store.LogicalLength)
+                        {
+                            int n = store.Read(offset, buf);
+                            if (n <= 0) break;
+                            dest.Write(buf, 0, n);
+                            offset += n;
+                        }
+                        dest.Flush(flushToDisk: true);
+                    }
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(buf);
+                }
+
+                if (Directory.Exists(vm.OriginalFolderPath))
+                    throw new IOException($"Destination folder '{vm.OriginalFolderPath}' already exists.");
+
+                Directory.Move(stagingDir, vm.OriginalFolderPath);
+
+                string stubPath = GetStubPath(vm.OriginalFolderPath);
+                if (File.Exists(stubPath))
+                    File.Delete(stubPath);
+
+                Directory.Move(vm.VaultStoreDirectory, archiveDir);
+            });
+        }
+        catch
+        {
+            try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); } catch { }
+            throw;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(masterKey);
+            CryptographicOperations.ZeroMemory(manifestKey);
+            CryptographicOperations.ZeroMemory(contentRootKey);
+        }
+
+        Settings.RegisteredVaultIds.Remove(vaultId);
+        SaveSettings();
+        Vaults.Remove(vm);
+        StatusMessage?.Invoke($"Restored '{vm.DisplayName}'. Encrypted backup archived at {archiveDir}.");
+        return (true, archiveDir);
+    }
+
+    public static string ResolveSafeStagingPath(string stagingDir, string stagingRootFullWithSep, string virtualPath)
+    {
+        if (!EncryptedVaultFileSystem.TryNormalizePath(virtualPath, out string normalized))
+            throw new CryptographicException($"Invalid path segment detected in manifest: '{virtualPath}'.");
+
+        string combined = Path.GetFullPath(Path.Combine(stagingDir, normalized.TrimStart('\\')));
+        if (!combined.StartsWith(stagingRootFullWithSep, StringComparison.OrdinalIgnoreCase))
+            throw new CryptographicException($"Path traversal blocked during restore: '{virtualPath}'.");
+        return combined;
+    }
+
+    public void UpdateAutoLockMinutes(int minutes)
+    {
+        Settings.AutoLockMinutes = Math.Max(0, minutes);
+        SaveSettings();
+    }
+
+    private void CheckAutoLock(TimeSpan systemIdle)
+    {
+        int timeoutMin = Settings.AutoLockMinutes;
+        if (timeoutMin <= 0) return;
+
+        TimeSpan threshold = TimeSpan.FromMinutes(timeoutMin);
+        foreach (string id in _mountManager.GetMountedVaultIds())
+        {
+            DateTime? lastIo = _mountManager.GetLastActivityUtc(id);
+            TimeSpan fsIdle = lastIo.HasValue ? DateTime.UtcNow - lastIo.Value : TimeSpan.Zero;
+
+            if (systemIdle >= threshold && fsIdle >= threshold)
+            {
+                System.Windows.Application.Current?.Dispatcher.Invoke(() =>
+                {
+                    var result = TryLockVault(id, force: false, out int handles);
+                    if (result == LockAttemptResult.BlockedByOpenHandles)
+                    {
+                        var vm = Vaults.FirstOrDefault(v => v.VaultId == id);
+                        StatusMessage?.Invoke(
+                            $"Auto-lock paused for '{vm?.DisplayName}': {handles} file(s) still open. Close them to auto-lock.");
+                    }
+                    else if (result == LockAttemptResult.Locked)
+                    {
+                        StatusMessage?.Invoke($"Auto-locked folder after {timeoutMin} minutes of inactivity.");
+                    }
+                });
+            }
+        }
+    }
+
+    private void LoadRegisteredVaults()
+    {
+        Vaults.Clear();
+        foreach (string vaultId in Settings.RegisteredVaultIds.ToList())
+        {
+            string dir = GetVaultStoreDir(vaultId);
+            if (!Directory.Exists(dir)) continue;
+
+            try
+            {
+                var meta = LoadVaultMetadataWithRecovery(dir);
+                Vaults.Add(new VaultViewModel
+                {
+                    VaultId = meta.VaultId,
+                    DisplayName = meta.DisplayName,
+                    OriginalFolderPath = meta.OriginalFolderPath,
+                    VaultStoreDirectory = dir,
+                    CreatedUtc = meta.CreatedUtc,
+                    IsUnlocked = false
+                });
+            }
+            catch { }
+        }
+    }
+
+    private void WriteStubPointer(VaultMetadata metadata)
+    {
+        string stubPath = GetStubPath(metadata.OriginalFolderPath);
+        string? parentDir = Path.GetDirectoryName(stubPath);
+        if (!string.IsNullOrEmpty(parentDir) && Directory.Exists(parentDir))
+        {
+            var stub = new VaultStubPointer
+            {
+                StubVersion = 2,
+                VaultId = metadata.VaultId,
+                DisplayName = metadata.DisplayName,
+                OriginalFolderPath = metadata.OriginalFolderPath
+            };
+            WriteAllBytesFlushed(stubPath, JsonSerializer.SerializeToUtf8Bytes(stub, JsonOpts));
+        }
+    }
+
+    public static VaultMetadata LoadVaultMetadataWithRecovery(string vaultStoreDir)
+    {
+        string primary = Path.Combine(vaultStoreDir, "vault.meta");
+        string backup = Path.Combine(vaultStoreDir, "vault.meta.bak");
+
+        if (TryLoadMetadataFile(primary, out var meta))
+            return meta!;
+
+        if (TryLoadMetadataFile(backup, out var recovered))
+        {
+            WriteAllBytesFlushed(primary + ".tmp", File.ReadAllBytes(backup));
+            File.Move(primary + ".tmp", primary, overwrite: true);
+            return recovered!;
+        }
+
+        throw new InvalidDataException($"Both vault.meta and vault.meta.bak are missing or corrupted in '{vaultStoreDir}'.");
+    }
+
+    private static bool TryLoadMetadataFile(string path, out VaultMetadata? meta)
+    {
+        meta = null;
+        if (!File.Exists(path)) return false;
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(path);
+            if (bytes.Length == 0) return false;
+            var parsed = JsonSerializer.Deserialize<VaultMetadata>(bytes);
+            if (parsed == null || string.IsNullOrWhiteSpace(parsed.VaultId) || string.IsNullOrWhiteSpace(parsed.WrappedMasterKeyBase64))
+                return false;
+            meta = parsed;
+            return true;
+        }
+        catch { return false; }
+    }
+
+    public static void SaveVaultMetadataAtomic(string vaultStoreDir, VaultMetadata metadata, bool syncBackupToNewCommitted = true)
+    {
+        string primary = Path.Combine(vaultStoreDir, "vault.meta");
+        string tmp = Path.Combine(vaultStoreDir, "vault.meta.tmp");
+        string backup = Path.Combine(vaultStoreDir, "vault.meta.bak");
+
+        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(metadata, JsonOpts);
+        WriteAllBytesFlushed(tmp, payload);
+
+        if (File.Exists(primary) && TryLoadMetadataFile(primary, out _))
+            WriteAllBytesFlushed(backup, File.ReadAllBytes(primary));
+
+        File.Move(tmp, primary, overwrite: true);
+
+        if (syncBackupToNewCommitted && TryLoadMetadataFile(primary, out _))
+        {
+            string bakTmp = backup + ".tmp";
+            WriteAllBytesFlushed(bakTmp, payload);
+            File.Move(bakTmp, backup, overwrite: true);
+        }
+    }
+
+    private static void WriteAllBytesFlushed(string path, byte[] bytes)
+    {
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        fs.Write(bytes, 0, bytes.Length);
+        fs.Flush(flushToDisk: true);
+    }
+
+    private AppSettings LoadSettings()
+    {
+        if (!File.Exists(_settingsPath)) return new AppSettings();
+        try { return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(_settingsPath)) ?? new AppSettings(); }
+        catch { return new AppSettings(); }
+    }
+
+    private void SaveSettings()
+    {
+        string tmp = _settingsPath + ".tmp";
+        WriteAllBytesFlushed(tmp, JsonSerializer.SerializeToUtf8Bytes(Settings, JsonOpts));
+        File.Move(tmp, _settingsPath, overwrite: true);
+    }
+
+    public static void OpenFolderInExplorer(string path)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = $"\"{path}\"",
+                UseShellExecute = true
+            });
+        }
+        catch { }
+    }
+
+    public void Dispose()
+    {
+        _inactivityMonitor?.Dispose();
+        ForceLockAllVaults();
+        _mountManager.Dispose();
+    }
+}

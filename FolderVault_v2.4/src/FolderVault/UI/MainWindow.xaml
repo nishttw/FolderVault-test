@@ -1,0 +1,242 @@
+<Window x:Class="FolderVault.UI.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="FolderVault v2 — Windows 11 Folder Protection"
+        Width="880"
+        Height="590"
+        MinWidth="760"
+        MinHeight="500"
+        WindowStartupLocation="CenterScreen"
+        Closing="Window_Closing"
+        Background="{StaticResource BgCanvas}"
+        Foreground="{StaticResource TextPrimary}"
+        FontFamily="Segoe UI Variable, Segoe UI">
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Grid Grid.Row="0" Margin="0,0,0,18">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="0">
+                <TextBlock Text="FolderVault v2"
+                           FontSize="22"
+                           FontWeight="SemiBold"
+                           Foreground="{StaticResource TextPrimary}" />
+                <TextBlock Text="AES-256-GCM + FVB2 Authenticated Headers • Crash-Safe WAL • Zero Virtual Drive Letters"
+                           FontSize="12.5"
+                           Foreground="{StaticResource TextSecondary}"
+                           Margin="0,3,0,0" />
+            </StackPanel>
+
+            <Button Grid.Column="1"
+                    Content="+ Protect Folder"
+                    Style="{StaticResource PrimaryButton}"
+                    VerticalAlignment="Center"
+                    Click="ProtectFolder_Click" />
+        </Grid>
+
+        <Border Grid.Row="1"
+                Background="{StaticResource BgSurface}"
+                BorderBrush="{StaticResource BorderSubtle}"
+                BorderThickness="1"
+                CornerRadius="10"
+                Padding="14,10"
+                Margin="0,0,0,16">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Orientation="Horizontal">
+                    <Button x:Name="UnlockButton"
+                            Content="Unlock Folder"
+                            Style="{StaticResource SecondaryButton}"
+                            IsEnabled="False"
+                            Click="UnlockFolder_Click"
+                            Margin="0,0,8,0" />
+                    <Button x:Name="LockButton"
+                            Content="Lock Folder"
+                            Style="{StaticResource SecondaryButton}"
+                            IsEnabled="False"
+                            Click="LockFolder_Click"
+                            Margin="0,0,8,0" />
+                    <Button x:Name="ChangePasswordButton"
+                            Content="Change Password"
+                            Style="{StaticResource SecondaryButton}"
+                            IsEnabled="False"
+                            Click="ChangePassword_Click"
+                            Margin="0,0,8,0" />
+                    <Button x:Name="UnprotectButton"
+                            Content="Remove Protection"
+                            Style="{StaticResource SecondaryButton}"
+                            IsEnabled="False"
+                            Click="UnprotectFolder_Click" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock Text="Auto-lock (idle):"
+                               FontSize="12.5"
+                               Foreground="{StaticResource TextSecondary}"
+                               VerticalAlignment="Center"
+                               Margin="0,0,8,0" />
+                    <ComboBox x:Name="AutoLockCombo"
+                              Width="128"
+                              SelectionChanged="AutoLockCombo_SelectionChanged"
+                              Background="{StaticResource BgCanvas}"
+                              Foreground="{StaticResource TextPrimary}"
+                              BorderBrush="{StaticResource BorderSubtle}">
+                        <ComboBoxItem Tag="0" Content="Disabled" />
+                        <ComboBoxItem Tag="5" Content="5 minutes" />
+                        <ComboBoxItem Tag="10" Content="10 minutes" />
+                        <ComboBoxItem Tag="15" Content="15 minutes" />
+                        <ComboBoxItem Tag="30" Content="30 minutes" />
+                        <ComboBoxItem Tag="60" Content="60 minutes" />
+                    </ComboBox>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <Border Grid.Row="2"
+                Background="{StaticResource BgSurface}"
+                BorderBrush="{StaticResource BorderSubtle}"
+                BorderThickness="1"
+                CornerRadius="10"
+                Padding="6">
+            <Grid>
+                <ListView x:Name="VaultListView"
+                          Background="Transparent"
+                          BorderThickness="0"
+                          Foreground="{StaticResource TextPrimary}"
+                          SelectionMode="Single"
+                          SelectionChanged="VaultListView_SelectionChanged"
+                          MouseDoubleClick="VaultListView_MouseDoubleClick"
+                          ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="Padding" Value="12,10" />
+                            <Setter Property="Margin" Value="2" />
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="ListViewItem">
+                                        <Border x:Name="RowBorder"
+                                                Background="Transparent"
+                                                CornerRadius="8"
+                                                Padding="{TemplateBinding Padding}">
+                                            <ContentPresenter />
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="RowBorder" Property="Background" Value="{StaticResource BgSurfaceHover}" />
+                                            </Trigger>
+                                            <Trigger Property="IsSelected" Value="True">
+                                                <Setter TargetName="RowBorder" Property="Background" Value="#1E293B" />
+                                                <Setter TargetName="RowBorder" Property="BorderBrush" Value="{StaticResource AccentBlue}" />
+                                                <Setter TargetName="RowBorder" Property="BorderThickness" Value="1" />
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.ItemTemplate>
+                        <DataTemplate>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="{Binding DisplayName}"
+                                               FontSize="14.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimary}" />
+                                    <TextBlock Text="{Binding OriginalFolderPath}"
+                                               FontSize="12"
+                                               Foreground="{StaticResource TextSecondary}"
+                                               Margin="0,2,0,0"
+                                               TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+
+                                <Border Grid.Column="1"
+                                        CornerRadius="12"
+                                        Padding="12,4"
+                                        VerticalAlignment="Center">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Setter Property="Background" Value="{StaticResource StatusLockedBg}" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsUnlocked}" Value="True">
+                                                    <Setter Property="Background" Value="{StaticResource StatusUnlockedBg}" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
+                                    <TextBlock Text="{Binding StatusText}" FontSize="12" FontWeight="SemiBold">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Foreground" Value="{StaticResource StatusLockedFg}" />
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsUnlocked}" Value="True">
+                                                        <Setter Property="Foreground" Value="{StaticResource StatusUnlockedFg}" />
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </Border>
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+
+                <StackPanel x:Name="EmptyStatePanel"
+                            VerticalAlignment="Center"
+                            HorizontalAlignment="Center"
+                            Visibility="Collapsed">
+                    <TextBlock Text="No protected folders yet"
+                               FontSize="16"
+                               FontWeight="SemiBold"
+                               Foreground="{StaticResource TextPrimary}"
+                               HorizontalAlignment="Center" />
+                    <TextBlock Text="Click '+ Protect Folder' to encrypt any local NTFS folder."
+                               FontSize="13"
+                               Foreground="{StaticResource TextSecondary}"
+                               Margin="0,6,0,0"
+                               HorizontalAlignment="Center" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <Grid Grid.Row="3" Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <TextBlock x:Name="StatusText"
+                       Grid.Column="0"
+                       Text="Ready. Auto-lock will pause if files are still open to protect unsaved work."
+                       FontSize="12"
+                       Foreground="{StaticResource TextSecondary}"
+                       VerticalAlignment="Center" />
+
+            <TextBlock x:Name="WinFspStatusText"
+                       Grid.Column="1"
+                       FontSize="12"
+                       Foreground="{StaticResource TextSecondary}"
+                       VerticalAlignment="Center" />
+        </Grid>
+    </Grid>
+</Window>

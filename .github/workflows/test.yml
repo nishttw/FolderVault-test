@@ -1,0 +1,119 @@
+name: FolderVault off-PC test
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set result paths
+        run: |
+          "RESULTS=$env:RUNNER_TEMP\results" | Out-File -Append $env:GITHUB_ENV
+          "REVIEW_REPORT=$env:RUNNER_TEMP\results\review-report.md" | Out-File -Append $env:GITHUB_ENV
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install WinFsp (latest release from github.com/winfsp/winfsp)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force $env:RESULTS | Out-Null
+          gh release download --repo winfsp/winfsp --pattern "winfsp-*.msi" --dir $env:RUNNER_TEMP
+          $msi = Get-ChildItem $env:RUNNER_TEMP -Filter "winfsp-*.msi" | Select-Object -First 1
+          Write-Host "Installing $($msi.Name)"
+          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$($msi.FullName)`" /qn INSTALLLEVEL=1000"
+          if ($p.ExitCode -ne 0) { throw "WinFsp install failed: $($p.ExitCode)" }
+          "WinFsp installer: $($msi.Name)" | Out-File -Append "$env:RESULTS\versions.txt"
+
+      - name: "Original step 1: Python source check"
+        id: spec
+        continue-on-error: true
+        working-directory: FolderVault_v2.4
+        run: python tests/verify_v2_4_spec.py
+
+      - name: "Compile the app"
+        id: build
+        continue-on-error: true
+        run: dotnet build FolderVault_v2.4/src/FolderVault/FolderVault.csproj -c Release -warnaserror- 2>&1 | Tee-Object "$env:RESULTS\build.log"; exit $LASTEXITCODE
+
+      - name: "Original step 2: its own tests, exactly as build.bat runs them"
+        id: orig
+        continue-on-error: true
+        run: dotnet test FolderVault_v2.4/tests/FolderVault.Tests/FolderVault.Tests.csproj -c Release --logger "trx;LogFileName=original.trx" --logger "console;verbosity=normal" --results-directory $env:RESULTS
+
+      - name: "Original tests again, with the self-contained reference check relaxed"
+        id: orig_retry
+        if: steps.orig.outcome == 'failure'
+        continue-on-error: true
+        run: dotnet test FolderVault_v2.4/tests/FolderVault.Tests/FolderVault.Tests.csproj -c Release -p:ValidateExecutableReferencesMatchSelfContained=false --logger "trx;LogFileName=original-retry.trx" --logger "console;verbosity=normal" --results-directory $env:RESULTS
+
+      - name: "Original step 3: publish the single-file exe"
+        id: publish
+        continue-on-error: true
+        run: dotnet publish FolderVault_v2.4/src/FolderVault/FolderVault.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist
+
+      - name: "Review tests P1-P8"
+        id: review
+        continue-on-error: true
+        run: dotnet test review/FolderVault.ReviewTests/FolderVault.ReviewTests.csproj -c Release --logger "trx;LogFileName=review.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS
+
+      - name: Summary
+        if: always()
+        run: |
+          $s = $env:GITHUB_STEP_SUMMARY
+          "## FolderVault off-PC test" | Out-File -Append $s
+          "" | Out-File -Append $s
+          "| Step | Result |" | Out-File -Append $s
+          "|---|---|" | Out-File -Append $s
+          "| Python source check | ${{ steps.spec.outcome }} |" | Out-File -Append $s
+          "| Compile the app | ${{ steps.build.outcome }} |" | Out-File -Append $s
+          "| Original tests (as build.bat) | ${{ steps.orig.outcome }} |" | Out-File -Append $s
+          "| Original tests (reference check relaxed) | ${{ steps.orig_retry.outcome }} |" | Out-File -Append $s
+          "| Publish single-file exe | ${{ steps.publish.outcome }} |" | Out-File -Append $s
+          "| Review tests P1-P8 | ${{ steps.review.outcome }} |" | Out-File -Append $s
+          if (Test-Path dist\FolderVault.exe) { "" | Out-File -Append $s; "Published exe size: $([math]::Round((Get-Item dist\FolderVault.exe).Length/1MB,1)) MB" | Out-File -Append $s }
+          if (Test-Path "$env:RESULTS\versions.txt") { "" | Out-File -Append $s; Get-Content "$env:RESULTS\versions.txt" | Out-File -Append $s }
+
+          foreach ($trx in Get-ChildItem $env:RESULTS -Filter *.trx -Recurse -ErrorAction SilentlyContinue) {
+            [xml]$t = Get-Content $trx.FullName
+            $c = $t.TestRun.ResultSummary.Counters
+            "" | Out-File -Append $s
+            "### $($trx.Name): $($c.passed) passed, $($c.failed) failed, $($c.total) total" | Out-File -Append $s
+            foreach ($r in $t.TestRun.Results.UnitTestResult) {
+              $msg = ""
+              if ($r.outcome -ne "Passed" -and $r.Output.ErrorInfo.Message) { $msg = " - " + (($r.Output.ErrorInfo.Message -split "`n")[0]).Trim() }
+              "- **$($r.outcome)** $($r.testName)$msg" | Out-File -Append $s
+            }
+          }
+
+          if (Test-Path $env:REVIEW_REPORT) {
+            "" | Out-File -Append $s
+            "### Review measurements" | Out-File -Append $s
+            Get-Content $env:REVIEW_REPORT | Out-File -Append $s
+          }
+
+          $warn = if (Test-Path "$env:RESULTS\build.log") { (Select-String -Path "$env:RESULTS\build.log" -Pattern "warning [A-Z]+[0-9]+" | ForEach-Object { $_.Line.Trim() } | Sort-Object -Unique) } else { @() }
+          "" | Out-File -Append $s
+          "### Compiler warnings ($(@($warn).Count))" | Out-File -Append $s
+          $warn | Select-Object -First 40 | ForEach-Object { "- ``$_``" } | Out-File -Append $s
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: foldervault-test-results
+          path: ${{ runner.temp }}\results
