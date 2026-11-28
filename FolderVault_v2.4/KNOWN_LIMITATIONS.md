@@ -15,3 +15,9 @@
 
 5. **NTFS Local Drive, OneDrive & One-Time Admin WinFsp Install:**
    - WinFsp directory mounts require NTFS (not FAT32/exFAT), can conflict with OneDrive cloud-filter folders, require a one-time Administrator UAC install for WinFsp, and must run as a **standard non-elevated user** during everyday use.
+
+6. **Junctions and Symbolic Links Not Supported:**
+   - Protecting a folder that contains junctions or symbolic links (`FileAttributes.ReparsePoint`) is refused to prevent encrypting or deleting files outside the target folder.
+
+7. **Debounced Index Persistence on Unclean Crash (While Unlocked):**
+   - When writing inside an unlocked vault, `manifest.enc` saves are debounced (~2 seconds) and flushed on `Flush`, `Cleanup`, `Close`, and unmount. If power is lost while a file size update is pending, remounting reconciles the size from the blob's HMAC-authenticated `FVB2` header; however, a brand-new file that was never closed, flushed, or debounced before the crash may not yet be recorded in `manifest.enc`.
