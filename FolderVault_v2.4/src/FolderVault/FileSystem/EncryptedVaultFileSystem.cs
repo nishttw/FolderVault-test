@@ -55,12 +55,12 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
 
     public int ActiveOpenFileHandleCount
     {
-        get { lock (_fsLock) return _activeContexts.Count(c => !c.IsDirectory); }
+        get { lock (_fsLock) return _activeContexts.Count(c => !c.IsDirectory && !c.CleanedUp); }
     }
 
     public int ActiveOpenHandleCount
     {
-        get { lock (_fsLock) return _activeContexts.Count; }
+        get { lock (_fsLock) return _activeContexts.Count(c => !c.CleanedUp); }
     }
 
     private sealed class OpenBlobHandle
@@ -77,6 +77,7 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         public Guid BlobId { get; set; }
         public bool DeleteOnClose { get; set; }
         public bool Modified { get; set; }
+        public bool CleanedUp { get; set; }
     }
 
     public EncryptedVaultFileSystem(
@@ -411,7 +412,7 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         host.CasePreservedNames = true;
         host.UnicodeOnDisk = true;
         host.PersistentAcls = false;
-        host.PostCleanupWhenModifiedOnly = true;
+        host.PostCleanupWhenModifiedOnly = false;
         host.PassQueryDirectoryPattern = false;
         host.FileSystemName = "FolderVault";
         return STATUS_SUCCESS;
@@ -960,6 +961,8 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         lock (_fsLock)
         {
             var ctx = (OpenFileContext)FileDesc;
+            // Mark cleaned up when the app closes its handle; Windows may delay Close() for cache teardown.
+            ctx.CleanedUp = true;
             if ((Flags & FSP_CLEANUP_DELETE) != 0 || ctx.DeleteOnClose)
             {
                 if (_manifest.Entries.TryGetValue(ctx.VirtualPath, out var entry))
