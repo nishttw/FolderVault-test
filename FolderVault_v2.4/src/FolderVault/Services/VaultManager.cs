@@ -1064,6 +1064,38 @@ public sealed class VaultManager : IDisposable
         }
     }
 
+    public async Task<bool> RecoverVaultManifestFromBackupAsync(string vaultId, SecureString password)
+    {
+        byte[] pwBytes = MemoryHardening.SecureStringToUtf8Bytes(password);
+        try { return await RecoverVaultManifestFromBackupAsync(vaultId, pwBytes); }
+        finally { CryptographicOperations.ZeroMemory(pwBytes); }
+    }
+
+    public async Task<bool> RecoverVaultManifestFromBackupAsync(string vaultId, byte[] passwordUtf8)
+    {
+        var vm = Vaults.FirstOrDefault(v => v.VaultId == vaultId)
+                 ?? throw new InvalidOperationException("Protected folder not found in registry.");
+
+        VaultMetadata metadata = LoadVaultMetadataWithRecovery(vm.VaultStoreDirectory);
+        byte[]? masterKey = await Task.Run(() => VaultCrypto.TryUnwrapMasterKey(passwordUtf8, metadata));
+        if (masterKey == null)
+            return false;
+
+        byte[] manifestKey = VaultCrypto.DeriveManifestKey(masterKey, vaultId);
+        try
+        {
+            string manifestPath = Path.Combine(vm.VaultStoreDirectory, "manifest.enc");
+            await Task.Run(() => VaultCrypto.RecoverManifestFromBackup(manifestPath, manifestKey, vaultId));
+            StatusMessage?.Invoke($"Loaded backup index for '{vm.DisplayName}'.");
+            return true;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(masterKey);
+            CryptographicOperations.ZeroMemory(manifestKey);
+        }
+    }
+
     public VaultViewModel? ResolveStubFile(string stubPath, out string? relocatedFolderPath)
     {
         relocatedFolderPath = null;

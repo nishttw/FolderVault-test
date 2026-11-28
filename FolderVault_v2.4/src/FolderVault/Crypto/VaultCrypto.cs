@@ -7,6 +7,28 @@ using FolderVault.Models;
 
 namespace FolderVault.Crypto;
 
+public sealed class ManifestRecoveryRequiredException : CryptographicException
+{
+    public string ManifestPath { get; }
+    public string BackupPath { get; }
+    public DateTime BackupLastWriteUtc { get; }
+
+    public ManifestRecoveryRequiredException(
+        string manifestPath,
+        string backupPath,
+        DateTime backupLastWriteUtc,
+        Exception innerException)
+        : base(
+            $"Vault index '{Path.GetFileName(manifestPath)}' failed verification ({innerException.Message}), " +
+            $"and an older backup from {backupLastWriteUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss} exists.",
+            innerException)
+    {
+        ManifestPath = manifestPath;
+        BackupPath = backupPath;
+        BackupLastWriteUtc = backupLastWriteUtc;
+    }
+}
+
 /// <summary>
 /// Hardened v2.1 cryptographic engine:
 /// - Strict KDF parameter bounds enforcement before calling Argon2id (blocks OOM/CPU DoS via tampered vault.meta)
@@ -226,12 +248,42 @@ public static class VaultCrypto
             string backupPath = manifestPath + ".bak";
             if (File.Exists(backupPath))
             {
-                var recovered = LoadManifestFileInternal(backupPath, manifestKey, vaultId);
-                File.Copy(backupPath, manifestPath, overwrite: true);
-                return recovered;
+                DateTime backupLastWriteUtc = File.GetLastWriteTimeUtc(backupPath);
+                throw new ManifestRecoveryRequiredException(manifestPath, backupPath, backupLastWriteUtc, primaryEx);
             }
             throw new CryptographicException($"Failed to authenticate manifest: {primaryEx.Message}", primaryEx);
         }
+    }
+
+    /// <summary>
+    /// Loads manifest.enc.bak ONLY after explicit user confirmation, preserving the damaged
+    /// manifest.enc as manifest.enc.damaged-&lt;timestamp&gt;.
+    /// </summary>
+    public static VaultManifest RecoverManifestFromBackup(string manifestPath, byte[] manifestKey, string vaultId)
+    {
+        string backupPath = manifestPath + ".bak";
+        if (!File.Exists(backupPath))
+            throw new FileNotFoundException("Backup manifest file does not exist.", backupPath);
+
+        var recovered = LoadManifestFileInternal(backupPath, manifestKey, vaultId);
+
+        if (File.Exists(manifestPath))
+        {
+            string damagedPath = manifestPath + $".damaged-{DateTime.UtcNow:yyyyMMddHHmmssfff}";
+            if (File.Exists(damagedPath))
+                damagedPath = manifestPath + $".damaged-{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}";
+            File.Move(manifestPath, damagedPath, overwrite: false);
+        }
+
+        string tempPath = manifestPath + ".tmp";
+        byte[] backupBytes = File.ReadAllBytes(backupPath);
+        using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            fs.Write(backupBytes, 0, backupBytes.Length);
+            fs.Flush(flushToDisk: true);
+        }
+        File.Move(tempPath, manifestPath, overwrite: true);
+        return recovered;
     }
 
     private static VaultManifest LoadManifestFileInternal(string path, byte[] manifestKey, string vaultId)

@@ -3,6 +3,8 @@ using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
+using FolderVault.Crypto;
 using FolderVault.FileSystem;
 using FolderVault.Models;
 using FolderVault.Services;
@@ -338,6 +340,36 @@ public partial class MainWindow : Window
             }
             UpdateButtonStates();
         }
+        catch (ManifestRecoveryRequiredException mrex)
+        {
+            if (ConfirmOpenManifestBackup(vm.DisplayName, mrex))
+            {
+                try
+                {
+                    StatusText.Text = $"Restoring backup index for '{vm.DisplayName}'...";
+                    bool recovered = await _vaultManager.RecoverVaultManifestFromBackupAsync(vm.VaultId, pwdDialog.SecurePassword);
+                    if (recovered)
+                    {
+                        await _vaultManager.UnlockVaultAsync(
+                            vm.VaultId,
+                            pwdDialog.SecurePassword,
+                            openInExplorer: true,
+                            confirmedRelocatedFolderPath: confirmedRelocatedFolderPath);
+                        UpdateButtonStates();
+                        return;
+                    }
+                }
+                catch (Exception recEx)
+                {
+                    System.Windows.MessageBox.Show(this, recEx.Message, "Backup Recovery Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    StatusText.Text = "Backup recovery failed.";
+                }
+            }
+            else
+            {
+                StatusText.Text = "Unlock cancelled (damaged index left untouched).";
+            }
+        }
         catch (Exception ex)
         {
             System.Windows.MessageBox.Show(this, ex.Message, "Unlock Error", MessageBoxButton.OK, MessageBoxImage.Error);
@@ -470,6 +502,37 @@ public partial class MainWindow : Window
             }
             UpdateButtonStates();
         }
+        catch (ManifestRecoveryRequiredException mrex)
+        {
+            if (ConfirmOpenManifestBackup(vm.DisplayName, mrex))
+            {
+                try
+                {
+                    StatusText.Text = $"Restoring backup index for '{vm.DisplayName}'...";
+                    bool recovered = await _vaultManager.RecoverVaultManifestFromBackupAsync(vm.VaultId, pwdDialog.SecurePassword);
+                    if (recovered)
+                    {
+                        var (ok, archivePath) = await _vaultManager.UnprotectVaultAsync(vm.VaultId, pwdDialog.SecurePassword);
+                        if (ok)
+                        {
+                            System.Windows.MessageBox.Show(
+                                this,
+                                $"'{vm.DisplayName}' has been restored.\n\nEncrypted backup archived at:\n{archivePath}",
+                                "FolderVault",
+                                MessageBoxButton.OK,
+                                MessageBoxImage.Information);
+                        }
+                        UpdateButtonStates();
+                        return;
+                    }
+                }
+                catch (Exception recEx)
+                {
+                    System.Windows.MessageBox.Show(this, recEx.Message, "Backup Recovery Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                }
+            }
+            StatusText.Text = "Remove protection cancelled (damaged index left untouched).";
+        }
         catch (Exception ex)
         {
             System.Windows.MessageBox.Show(this, ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
@@ -478,6 +541,31 @@ public partial class MainWindow : Window
         {
             IsEnabled = true;
         }
+    }
+
+    private bool ConfirmOpenManifestBackup(string displayName, ManifestRecoveryRequiredException ex)
+    {
+        string backupTime = ex.BackupLastWriteUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+        var openBackupButton = new WinForms.TaskDialogCommandLinkButton(
+            $"Open the older backup (files changed after {backupTime} may be missing)",
+            "Keeps the damaged manifest.enc as manifest.enc.damaged-<timestamp> and loads manifest.enc.bak.");
+        var cancelButton = WinForms.TaskDialogButton.Cancel;
+
+        var page = new WinForms.TaskDialogPage
+        {
+            Caption = $"Damaged Vault Index — {displayName}",
+            Heading = $"The vault index for '{displayName}' failed integrity verification",
+            Text =
+                "The primary index (manifest.enc) is damaged or corrupted.\n" +
+                $"An older backup (manifest.enc.bak) from {backupTime} is available.\n\n" +
+                "Choose whether to open the older backup or cancel and leave all files untouched.",
+            Icon = WinForms.TaskDialogIcon.Warning,
+            Buttons = { openBackupButton, cancelButton },
+            DefaultButton = cancelButton
+        };
+
+        var result = WinForms.TaskDialog.ShowDialog(new WindowInteropHelper(this).Handle, page);
+        return result == openBackupButton;
     }
 
     private void AutoLockCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
