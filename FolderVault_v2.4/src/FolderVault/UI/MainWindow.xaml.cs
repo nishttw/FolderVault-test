@@ -25,11 +25,14 @@ public partial class MainWindow : Window
         _vaultManager = vaultManager;
         VaultListView.ItemsSource = _vaultManager.Vaults;
         _vaultManager.Vaults.CollectionChanged += Vaults_CollectionChanged;
+        ArchivesListView.ItemsSource = _vaultManager.ArchivedVaults;
+        _vaultManager.ArchivedVaults.CollectionChanged += (_, _) => UpdateArchivesState();
         _vaultManager.StatusMessage += msg => Dispatcher.Invoke(() => StatusText.Text = msg);
 
         InitializeAutoLockSelection();
         UpdateWinFspIndicator();
         UpdateEmptyState();
+        UpdateArchivesState();
 
         Loaded += async (_, _) => await ProcessPendingRecoveriesAsync();
     }
@@ -40,6 +43,17 @@ public partial class MainWindow : Window
     /// </summary>
     private async Task ProcessPendingRecoveriesAsync()
     {
+        if (_vaultManager.StartupWarnings.Count > 0)
+        {
+            StatusText.Text = _vaultManager.StartupWarnings[0];
+            System.Windows.MessageBox.Show(
+                this,
+                string.Join("\n\n", _vaultManager.StartupWarnings),
+                "FolderVault — Startup Warning",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+
         foreach (var item in _vaultManager.PendingRecoveries.ToList())
         {
             if (item.Kind == PendingRecoveryKind.PendingPostCommitVerification)
@@ -176,6 +190,39 @@ public partial class MainWindow : Window
         EmptyStatePanel.Visibility = _vaultManager.Vaults.Count == 0
             ? Visibility.Visible
             : Visibility.Collapsed;
+    }
+
+    private void UpdateArchivesState()
+    {
+        bool hasArchives = _vaultManager.ArchivedVaults.Count > 0;
+        ArchivesListView.Visibility = hasArchives ? Visibility.Visible : Visibility.Collapsed;
+        EmptyArchivesText.Visibility = hasArchives ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void RestoreArchive_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not ArchivedVaultItem item)
+            return;
+
+        try
+        {
+            var restored = _vaultManager.RestoreArchivedVault(item);
+            VaultListView.SelectedItem = restored;
+            UpdateButtonStates();
+            if (restored.HasConflictWarning)
+            {
+                System.Windows.MessageBox.Show(
+                    this,
+                    $"Restored '{restored.DisplayName}' to the list.\n\n{restored.ConflictWarning}",
+                    "Folder Path Conflict",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Windows.MessageBox.Show(this, ex.Message, "Restore Archive Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
     }
 
     private void Vaults_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)

@@ -9,6 +9,7 @@ public sealed class VaultViewModel : INotifyPropertyChanged
     private string _statusText = "Locked";
     private string _originalFolderPath = string.Empty;
     private DateTime? _unlockedAtUtc;
+    private string? _conflictWarning;
 
     public string VaultId { get; init; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
@@ -62,8 +63,36 @@ public sealed class VaultViewModel : INotifyPropertyChanged
         }
     }
 
+    public string? ConflictWarning
+    {
+        get => _conflictWarning;
+        set
+        {
+            if (_conflictWarning == value) return;
+            _conflictWarning = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(HasConflictWarning));
+        }
+    }
+
+    public bool HasConflictWarning => !string.IsNullOrEmpty(ConflictWarning);
+
     public event PropertyChangedEventHandler? PropertyChanged;
 
     private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
         => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+}
+
+public sealed class ArchivedVaultItem
+{
+    public string ArchiveDirectoryName { get; init; } = string.Empty;
+    public string ArchivePath { get; init; } = string.Empty;
+    public string VaultId { get; init; } = string.Empty;
+    public string DisplayName { get; init; } = string.Empty;
+    public string OriginalFolderPath { get; init; } = string.Empty;
+    public bool HasValidMetadata { get; init; }
+
+    public string SubtitleText => HasValidMetadata
+        ? $"{OriginalFolderPath} ({ArchiveDirectoryName})"
+        : $"No valid vault.meta ({ArchiveDirectoryName})";
 }

@@ -41,10 +41,13 @@ public sealed class VaultManager : IDisposable
     private readonly IReadOnlyList<string> _recoverySearchRoots;
     private readonly VaultMountManager _mountManager;
     private readonly InactivityMonitor? _inactivityMonitor;
+    private bool _settingsCorruptedOnStartup;
 
     public AppSettings Settings { get; private set; }
     public ObservableCollection<VaultViewModel> Vaults { get; } = new();
     public ObservableCollection<PendingRecoveryItem> PendingRecoveries { get; } = new();
+    public ObservableCollection<ArchivedVaultItem> ArchivedVaults { get; } = new();
+    public ObservableCollection<string> StartupWarnings { get; } = new();
 
     public string RecoveryQuarantineRoot => _recoveryQuarantineRoot;
 
@@ -85,6 +88,7 @@ public sealed class VaultManager : IDisposable
 
         RunStartupRecovery();
         LoadRegisteredVaults();
+        RefreshArchives();
 
         if (enableInactivityTimer)
         {
@@ -451,6 +455,7 @@ public sealed class VaultManager : IDisposable
     public void RunStartupRecovery()
     {
         PendingRecoveries.Clear();
+        StartupWarnings.Clear();
         var activeTxnVaultIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         if (Directory.Exists(_transactionsRoot))
@@ -482,6 +487,11 @@ public sealed class VaultManager : IDisposable
                 activeTxnVaultIds.Add(txn.VaultId);
                 RecoverProtectionTransaction(txn, txnFile);
             }
+        }
+
+        if (_settingsCorruptedOnStartup)
+        {
+            StartupWarnings.Add("settings.json could not be read, was renamed to settings.corrupt-*.json, and registered vaults were rebuilt from disk.");
         }
 
         // Recover orphaned vault stores not listed in settings.json and not owned by an active transaction
@@ -864,13 +874,25 @@ public sealed class VaultManager : IDisposable
             string manifestBak = manifestPath + ".bak";
             bool hasManifest = File.Exists(manifestPath) || File.Exists(manifestBak);
 
-            if (hasManifest && !Directory.Exists(meta.OriginalFolderPath))
+            if (hasManifest)
             {
-                Settings.RegisteredVaultIds.Add(meta.VaultId);
-                SaveSettings();
-                string stubPath = GetStubPath(meta.OriginalFolderPath);
-                if (!File.Exists(stubPath))
-                    WriteStubPointer(meta);
+                if (!Settings.RegisteredVaultIds.Contains(meta.VaultId, StringComparer.OrdinalIgnoreCase))
+                {
+                    Settings.RegisteredVaultIds.Add(meta.VaultId);
+                    SaveSettings();
+                }
+
+                if (!Directory.Exists(meta.OriginalFolderPath))
+                {
+                    string stubPath = GetStubPath(meta.OriginalFolderPath);
+                    if (!File.Exists(stubPath))
+                        WriteStubPointer(meta);
+                }
+                else
+                {
+                    StatusMessage?.Invoke(
+                        $"Warning: a folder already exists at {meta.OriginalFolderPath}; rename it before unlocking.");
+                }
                 return;
             }
         }
@@ -884,6 +906,7 @@ public sealed class VaultManager : IDisposable
         if (!Directory.Exists(vaultStoreDir)) return;
         string quarantinePath = Path.Combine(_archivesRoot, $"{prefix}_{DateTime.UtcNow:yyyyMMddHHmmssfff}");
         try { Directory.Move(vaultStoreDir, quarantinePath); } catch { }
+        RefreshArchives();
     }
 
     private void AdvanceTransactionPhase(ProtectionTransactionRecord txn, ProtectionTransactionPhase nextPhase)
@@ -1042,6 +1065,7 @@ public sealed class VaultManager : IDisposable
 
                 vm.IsUnlocked = true;
                 vm.UnlockedAtUtc = DateTime.UtcNow;
+                vm.ConflictWarning = null;
                 StatusMessage?.Invoke($"Unlocked '{vm.DisplayName}'.");
 
                 if (openInExplorer)
@@ -1143,6 +1167,9 @@ public sealed class VaultManager : IDisposable
 
         vm.IsUnlocked = false;
         vm.UnlockedAtUtc = null;
+        vm.ConflictWarning = Directory.Exists(vm.OriginalFolderPath)
+            ? $"Warning: a folder already exists at {vm.OriginalFolderPath}; rename it before unlocking."
+            : null;
         StatusMessage?.Invoke($"Locked '{vm.DisplayName}'.");
         return LockAttemptResult.Locked;
     }
@@ -1298,6 +1325,7 @@ public sealed class VaultManager : IDisposable
         Settings.RegisteredVaultIds.Remove(vaultId);
         SaveSettings();
         Vaults.Remove(vm);
+        RefreshArchives();
         StatusMessage?.Invoke($"Restored '{vm.DisplayName}'. Encrypted backup archived at {archiveDir}.");
         return (true, archiveDir);
     }
@@ -1361,6 +1389,14 @@ public sealed class VaultManager : IDisposable
             try
             {
                 var meta = LoadVaultMetadataWithRecovery(dir);
+                bool hasConflict = !_mountManager.IsMounted(meta.VaultId) && Directory.Exists(meta.OriginalFolderPath);
+                string? conflictWarning = hasConflict
+                    ? $"Warning: a folder already exists at {meta.OriginalFolderPath}; rename it before unlocking."
+                    : null;
+
+                if (conflictWarning != null && !StartupWarnings.Contains(conflictWarning))
+                    StartupWarnings.Add(conflictWarning);
+
                 Vaults.Add(new VaultViewModel
                 {
                     VaultId = meta.VaultId,
@@ -1368,11 +1404,84 @@ public sealed class VaultManager : IDisposable
                     OriginalFolderPath = meta.OriginalFolderPath,
                     VaultStoreDirectory = dir,
                     CreatedUtc = meta.CreatedUtc,
-                    IsUnlocked = false
+                    IsUnlocked = _mountManager.IsMounted(meta.VaultId),
+                    ConflictWarning = conflictWarning
                 });
             }
             catch { }
         }
+    }
+
+    public void RefreshArchives()
+    {
+        ArchivedVaults.Clear();
+        if (!Directory.Exists(_archivesRoot)) return;
+
+        foreach (string dir in Directory.EnumerateDirectories(_archivesRoot).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+        {
+            string dirName = Path.GetFileName(dir);
+            try
+            {
+                var meta = LoadVaultMetadataWithRecovery(dir);
+                ArchivedVaults.Add(new ArchivedVaultItem
+                {
+                    ArchiveDirectoryName = dirName,
+                    ArchivePath = dir,
+                    VaultId = meta.VaultId,
+                    DisplayName = string.IsNullOrWhiteSpace(meta.DisplayName) ? dirName : meta.DisplayName,
+                    OriginalFolderPath = meta.OriginalFolderPath,
+                    HasValidMetadata = true
+                });
+            }
+            catch
+            {
+                ArchivedVaults.Add(new ArchivedVaultItem
+                {
+                    ArchiveDirectoryName = dirName,
+                    ArchivePath = dir,
+                    DisplayName = dirName,
+                    HasValidMetadata = false
+                });
+            }
+        }
+    }
+
+    public VaultViewModel RestoreArchivedVault(ArchivedVaultItem item)
+    {
+        if (!item.HasValidMetadata || !Directory.Exists(item.ArchivePath))
+            throw new InvalidOperationException("Selected archive does not have a valid vault.meta file.");
+
+        var meta = LoadVaultMetadataWithRecovery(item.ArchivePath);
+        string targetStoreDir = GetVaultStoreDir(meta.VaultId);
+        if (Directory.Exists(targetStoreDir) ||
+            Vaults.Any(v => v.VaultId.Equals(meta.VaultId, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new InvalidOperationException($"A vault with ID '{meta.VaultId}' is already in the list.");
+        }
+
+        Directory.Move(item.ArchivePath, targetStoreDir);
+
+        if (!Settings.RegisteredVaultIds.Contains(meta.VaultId, StringComparer.OrdinalIgnoreCase))
+        {
+            Settings.RegisteredVaultIds.Add(meta.VaultId);
+            SaveSettings();
+        }
+
+        if (!Directory.Exists(meta.OriginalFolderPath))
+        {
+            string stubPath = GetStubPath(meta.OriginalFolderPath);
+            if (!File.Exists(stubPath))
+                WriteStubPointer(meta);
+        }
+
+        RefreshArchives();
+        LoadRegisteredVaults();
+
+        var restored = Vaults.First(v => v.VaultId.Equals(meta.VaultId, StringComparison.OrdinalIgnoreCase));
+        StatusMessage?.Invoke(Directory.Exists(meta.OriginalFolderPath)
+            ? $"Restored '{meta.DisplayName}' to list (warning: a folder already exists at {meta.OriginalFolderPath}; rename it before unlocking)."
+            : $"Restored '{meta.DisplayName}' to list.");
+        return restored;
     }
 
     private void WriteStubPointer(VaultMetadata metadata)
@@ -1459,8 +1568,34 @@ public sealed class VaultManager : IDisposable
     private AppSettings LoadSettings()
     {
         if (!File.Exists(_settingsPath)) return new AppSettings();
-        try { return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(_settingsPath)) ?? new AppSettings(); }
-        catch { return new AppSettings(); }
+        try
+        {
+            string raw = File.ReadAllText(_settingsPath);
+            if (string.IsNullOrWhiteSpace(raw))
+                throw new InvalidDataException("settings.json is empty.");
+            var parsed = JsonSerializer.Deserialize<AppSettings>(raw);
+            if (parsed == null)
+                throw new InvalidDataException("settings.json deserialized to null.");
+            parsed.RegisteredVaultIds ??= new List<string>();
+            return parsed;
+        }
+        catch
+        {
+            _settingsCorruptedOnStartup = true;
+            try
+            {
+                string corruptPath = Path.Combine(
+                    _appDataRoot,
+                    $"settings.corrupt-{DateTime.UtcNow:yyyyMMddHHmmssfff}.json");
+                if (File.Exists(corruptPath))
+                    corruptPath = Path.Combine(
+                        _appDataRoot,
+                        $"settings.corrupt-{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}.json");
+                File.Move(_settingsPath, corruptPath, overwrite: false);
+            }
+            catch { }
+            return new AppSettings();
+        }
     }
 
     private void SaveSettings()
