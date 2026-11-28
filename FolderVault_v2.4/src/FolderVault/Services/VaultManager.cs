@@ -533,7 +533,7 @@ public sealed class VaultManager : IDisposable
 
         // 100% cryptographically verified! Safe to ensure registration, launcher, and remove staged plaintext.
         var meta = LoadVaultMetadataWithRecovery(item.VaultStoreDir);
-        if (!Settings.RegisteredVaultIds.Contains(meta.VaultId, StringComparison.OrdinalIgnoreCase))
+        if (!Settings.RegisteredVaultIds.Contains(meta.VaultId, StringComparer.OrdinalIgnoreCase))
         {
             Settings.RegisteredVaultIds.Add(meta.VaultId);
             SaveSettings();
