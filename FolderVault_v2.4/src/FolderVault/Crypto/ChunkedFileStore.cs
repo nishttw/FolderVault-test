@@ -35,6 +35,7 @@ public sealed class ChunkedFileStore : IDisposable
     public const int PlaintextChunkSize = 65536; // 64 KiB
     public const int ChunkOverhead = VaultCrypto.NonceSizeBytes + VaultCrypto.TagSizeBytes; // 28 bytes
     public const int EncryptedChunkStride = ChunkOverhead + PlaintextChunkSize; // 65564 bytes
+    public const int MaxChunksPerTransaction = 256; // 16 MiB plaintext per WAL transaction
 
     private static readonly byte[] Magic = Encoding.ASCII.GetBytes("FVB2");
     private static readonly byte[] TxWalMagic = Encoding.ASCII.GetBytes("FVTX");
@@ -195,8 +196,8 @@ public sealed class ChunkedFileStore : IDisposable
     }
 
     /// <summary>
-    /// Writes plaintext bytes as ONE atomic multi-chunk FVTX transaction journal (v2.3 Issue #1).
-    /// Covers any gap-extension + all touched chunks in a single journaled transaction.
+    /// Writes plaintext bytes using bounded multi-chunk FVTX transaction journals (at most 256 chunks / 16 MiB each).
+    /// Covers any gap-extension + all touched chunks in ordered, individually consistent transactions.
     /// Optional onAfterChunkApplied(appliedIndex) is a test hook for simulating power loss after
     /// any intermediate chunk write.
     /// </summary>
@@ -212,61 +213,80 @@ public sealed class ChunkedFileStore : IDisposable
             if (offset < 0) throw new ArgumentOutOfRangeException(nameof(offset));
             if (source.Length == 0) return 0;
 
-            long finalLogicalLength = Math.Max(_logicalLength, offset + source.Length);
+            long writeEnd = offset + source.Length;
             long firstChunk = (offset > _logicalLength)
                 ? (_logicalLength / PlaintextChunkSize)
                 : (offset / PlaintextChunkSize);
-            long lastChunk = (offset + source.Length - 1) / PlaintextChunkSize;
+            long lastChunk = (writeEnd - 1) / PlaintextChunkSize;
 
-            var prepared = new List<PreparedChunkRecord>();
+            var prepared = new List<PreparedChunkRecord>(MaxChunksPerTransaction);
+            byte[] plainBuf = new byte[PlaintextChunkSize];
+            int appliedBase = 0;
 
-            for (long chunkIndex = firstChunk; chunkIndex <= lastChunk; chunkIndex++)
+            using var aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes);
+            try
             {
-                long chunkStart = chunkIndex * PlaintextChunkSize;
-                int existingLen = GetChunkPlaintextLength(chunkIndex, _logicalLength);
-                int targetLen = GetChunkPlaintextLength(chunkIndex, finalLogicalLength);
-                if (targetLen <= 0) continue;
-
-                byte[] plainChunk = new byte[targetLen];
-                try
+                for (long batchStart = firstChunk; batchStart <= lastChunk; batchStart += MaxChunksPerTransaction)
                 {
-                    if (existingLen > 0)
+                    long batchEnd = Math.Min(lastChunk, batchStart + MaxChunksPerTransaction - 1);
+                    bool isFinalBatch = batchEnd == lastChunk;
+                    long batchEndOffset = isFinalBatch
+                        ? writeEnd
+                        : (batchEnd + 1L) * PlaintextChunkSize;
+                    long batchLogicalLength = Math.Max(_logicalLength, batchEndOffset);
+
+                    prepared.Clear();
+                    for (long chunkIndex = batchStart; chunkIndex <= batchEnd; chunkIndex++)
                     {
-                        byte[] existing = DecryptChunkInternal(chunkIndex);
-                        try { existing.AsSpan(0, Math.Min(existingLen, targetLen)).CopyTo(plainChunk); }
-                        finally { CryptographicOperations.ZeroMemory(existing); }
+                        long chunkStart = chunkIndex * PlaintextChunkSize;
+                        int existingLen = GetChunkPlaintextLength(chunkIndex, _logicalLength);
+                        int targetLen = GetChunkPlaintextLength(chunkIndex, batchLogicalLength);
+                        if (targetLen <= 0) continue;
+
+                        Span<byte> plainChunk = plainBuf.AsSpan(0, targetLen);
+                        plainChunk.Clear();
+
+                        if (existingLen > 0)
+                        {
+                            byte[] existing = DecryptChunkInternal(chunkIndex);
+                            try { existing.AsSpan(0, Math.Min(existingLen, targetLen)).CopyTo(plainChunk); }
+                            finally { CryptographicOperations.ZeroMemory(existing); }
+                        }
+
+                        // Overlay any overlapping bytes from source onto plainChunk
+                        long overlapStart = Math.Max(chunkStart, offset);
+                        long overlapEnd = Math.Min(chunkStart + targetLen, writeEnd);
+                        if (overlapStart < overlapEnd)
+                        {
+                            int srcOff = (int)(overlapStart - offset);
+                            int dstOff = (int)(overlapStart - chunkStart);
+                            int len = (int)(overlapEnd - overlapStart);
+                            source.Slice(srcOff, len).CopyTo(plainChunk.Slice(dstOff, len));
+                        }
+
+                        prepared.Add(new PreparedChunkRecord
+                        {
+                            ChunkIndex = chunkIndex,
+                            EncryptedRecord = EncryptChunkRecordInternal(aes, chunkIndex, plainChunk)
+                        });
                     }
 
-                    // Overlay any overlapping bytes from source onto plainChunk
-                    long overlapStart = Math.Max(chunkStart, offset);
-                    long overlapEnd = Math.Min(chunkStart + targetLen, offset + source.Length);
-                    if (overlapStart < overlapEnd)
-                    {
-                        int srcOff = (int)(overlapStart - offset);
-                        int dstOff = (int)(overlapStart - chunkStart);
-                        int len = (int)(overlapEnd - overlapStart);
-                        source.Slice(srcOff, len).CopyTo(plainChunk.AsSpan(dstOff, len));
-                    }
+                    CommitTransactionViaWalInternal(
+                        prepared,
+                        batchLogicalLength,
+                        keepWalOnDisk: isFinalBatch && deferWalCleanup,
+                        onAfterChunkApplied: onAfterChunkApplied,
+                        chunkEventOffset: appliedBase);
 
-                    prepared.Add(new PreparedChunkRecord
-                    {
-                        ChunkIndex = chunkIndex,
-                        EncryptedRecord = EncryptChunkRecordInternal(chunkIndex, plainChunk)
-                    });
-                }
-                finally
-                {
-                    CryptographicOperations.ZeroMemory(plainChunk);
+                    _logicalLength = batchLogicalLength;
+                    appliedBase += prepared.Count;
                 }
             }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plainBuf);
+            }
 
-            CommitTransactionViaWalInternal(
-                prepared,
-                finalLogicalLength,
-                keepWalOnDisk: deferWalCleanup,
-                onAfterChunkApplied: onAfterChunkApplied);
-
-            _logicalLength = finalLogicalLength;
             return source.Length;
         }
     }
@@ -331,10 +351,11 @@ public sealed class ChunkedFileStore : IDisposable
             byte[] existing = DecryptChunkInternal(lastChunkIndex);
             try
             {
+                using var aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes);
                 prepared.Add(new PreparedChunkRecord
                 {
                     ChunkIndex = lastChunkIndex,
-                    EncryptedRecord = EncryptChunkRecordInternal(lastChunkIndex, existing.AsSpan(0, tailLen))
+                    EncryptedRecord = EncryptChunkRecordInternal(aes, lastChunkIndex, existing.AsSpan(0, tailLen))
                 });
             }
             finally
@@ -347,62 +368,83 @@ public sealed class ChunkedFileStore : IDisposable
         }
         else
         {
-            // Zero-extend across one or more chunks in a single atomic FVTX transaction
+            // Zero-extend in ordered WAL batches of at most MaxChunksPerTransaction (16 MiB)
             long firstChunk = _logicalLength / PlaintextChunkSize;
             long lastChunk = (newLength - 1) / PlaintextChunkSize;
+            byte[] plainBuf = new byte[PlaintextChunkSize];
+            int appliedBase = 0;
 
-            for (long chunkIndex = firstChunk; chunkIndex <= lastChunk; chunkIndex++)
+            using var aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes);
+            try
             {
-                int existingLen = GetChunkPlaintextLength(chunkIndex, _logicalLength);
-                int targetLen = GetChunkPlaintextLength(chunkIndex, newLength);
-                byte[] plainChunk = new byte[targetLen];
-                try
+                for (long batchStart = firstChunk; batchStart <= lastChunk; batchStart += MaxChunksPerTransaction)
                 {
-                    if (existingLen > 0)
+                    long batchEnd = Math.Min(lastChunk, batchStart + MaxChunksPerTransaction - 1);
+                    bool isFinalBatch = batchEnd == lastChunk;
+                    long batchLogicalLength = isFinalBatch
+                        ? newLength
+                        : (batchEnd + 1L) * PlaintextChunkSize;
+
+                    prepared.Clear();
+                    for (long chunkIndex = batchStart; chunkIndex <= batchEnd; chunkIndex++)
                     {
-                        byte[] existing = DecryptChunkInternal(chunkIndex);
-                        try { existing.AsSpan(0, existingLen).CopyTo(plainChunk); }
-                        finally { CryptographicOperations.ZeroMemory(existing); }
+                        int existingLen = GetChunkPlaintextLength(chunkIndex, _logicalLength);
+                        int targetLen = GetChunkPlaintextLength(chunkIndex, batchLogicalLength);
+                        if (targetLen <= 0) continue;
+
+                        Span<byte> plainChunk = plainBuf.AsSpan(0, targetLen);
+                        plainChunk.Clear();
+
+                        if (existingLen > 0)
+                        {
+                            byte[] existing = DecryptChunkInternal(chunkIndex);
+                            try { existing.AsSpan(0, existingLen).CopyTo(plainChunk); }
+                            finally { CryptographicOperations.ZeroMemory(existing); }
+                        }
+
+                        prepared.Add(new PreparedChunkRecord
+                        {
+                            ChunkIndex = chunkIndex,
+                            EncryptedRecord = EncryptChunkRecordInternal(aes, chunkIndex, plainChunk)
+                        });
                     }
 
-                    prepared.Add(new PreparedChunkRecord
-                    {
-                        ChunkIndex = chunkIndex,
-                        EncryptedRecord = EncryptChunkRecordInternal(chunkIndex, plainChunk)
-                    });
-                }
-                finally
-                {
-                    CryptographicOperations.ZeroMemory(plainChunk);
+                    CommitTransactionViaWalInternal(
+                        prepared,
+                        batchLogicalLength,
+                        keepWalOnDisk: isFinalBatch && deferWalCleanup,
+                        onAfterChunkApplied: onAfterChunkApplied,
+                        chunkEventOffset: appliedBase);
+
+                    _logicalLength = batchLogicalLength;
+                    appliedBase += prepared.Count;
                 }
             }
-
-            CommitTransactionViaWalInternal(prepared, newLength, keepWalOnDisk: deferWalCleanup, onAfterChunkApplied: onAfterChunkApplied);
-            _logicalLength = newLength;
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plainBuf);
+            }
         }
     }
 
-    private byte[] EncryptChunkRecordInternal(long chunkIndex, ReadOnlySpan<byte> plaintext)
+    private byte[] EncryptChunkRecordInternal(AesGcm aes, long chunkIndex, ReadOnlySpan<byte> plaintext)
     {
-        byte[] nonce = RandomNumberGenerator.GetBytes(VaultCrypto.NonceSizeBytes);
-        byte[] tag = new byte[VaultCrypto.TagSizeBytes];
-        byte[] ciphertext = new byte[plaintext.Length];
+        byte[] record = new byte[ChunkOverhead + plaintext.Length];
+        Span<byte> nonce = record.AsSpan(0, VaultCrypto.NonceSizeBytes);
+        Span<byte> tag = record.AsSpan(VaultCrypto.NonceSizeBytes, VaultCrypto.TagSizeBytes);
+        Span<byte> ciphertext = record.AsSpan(ChunkOverhead);
+
+        RandomNumberGenerator.Fill(nonce);
 
         Span<byte> aad = stackalloc byte[28];
         BuildChunkAad(aad, _blobId, chunkIndex);
 
-        using (var aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes))
-            aes.Encrypt(nonce, plaintext, ciphertext, tag, aad);
-
-        byte[] record = new byte[ChunkOverhead + ciphertext.Length];
-        nonce.CopyTo(record.AsSpan(0, VaultCrypto.NonceSizeBytes));
-        tag.CopyTo(record.AsSpan(VaultCrypto.NonceSizeBytes, VaultCrypto.TagSizeBytes));
-        ciphertext.CopyTo(record.AsSpan(ChunkOverhead));
+        aes.Encrypt(nonce, plaintext, ciphertext, tag, aad);
         return record;
     }
 
     /// <summary>
-    /// Writes ALL chunk records in a single FVTX WAL with HMAC commit marker, flushes WAL to disk,
+    /// Streams chunk records into an FVTX WAL with HMAC commit marker, flushes WAL to disk,
     /// then applies every chunk + authenticated header to .fvb. Retains .wal on disk whenever
     /// keepWalOnDisk=true until manifest.enc commits.
     /// </summary>
@@ -410,33 +452,39 @@ public sealed class ChunkedFileStore : IDisposable
         List<PreparedChunkRecord> entries,
         long newLogicalLength,
         bool keepWalOnDisk,
-        Action<int>? onAfterChunkApplied)
+        Action<int>? onAfterChunkApplied,
+        int chunkEventOffset = 0)
     {
-        int bodySize = 32;
-        foreach (var e in entries)
-            bodySize += 12 + e.EncryptedRecord.Length;
+        if (entries.Count > MaxChunksPerTransaction)
+            throw new ArgumentOutOfRangeException(nameof(entries), $"WAL transaction exceeds {MaxChunksPerTransaction} chunks.");
 
-        byte[] walBody = new byte[bodySize];
-        TxWalMagic.CopyTo(walBody.AsSpan(0, 4));
-        _blobId.TryWriteBytes(walBody.AsSpan(4, 16));
-        BinaryPrimitives.WriteInt64LittleEndian(walBody.AsSpan(20, 8), newLogicalLength);
-        BinaryPrimitives.WriteInt32LittleEndian(walBody.AsSpan(28, 4), entries.Count);
+        Span<byte> walHeader = stackalloc byte[32];
+        TxWalMagic.CopyTo(walHeader[..4]);
+        _blobId.TryWriteBytes(walHeader.Slice(4, 16));
+        BinaryPrimitives.WriteInt64LittleEndian(walHeader.Slice(20, 8), newLogicalLength);
+        BinaryPrimitives.WriteInt32LittleEndian(walHeader.Slice(28, 4), entries.Count);
 
-        int cursor = 32;
-        foreach (var e in entries)
-        {
-            BinaryPrimitives.WriteInt64LittleEndian(walBody.AsSpan(cursor, 8), e.ChunkIndex);
-            BinaryPrimitives.WriteInt32LittleEndian(walBody.AsSpan(cursor + 8, 4), e.EncryptedRecord.Length);
-            e.EncryptedRecord.CopyTo(walBody.AsSpan(cursor + 12));
-            cursor += 12 + e.EncryptedRecord.Length;
-        }
+        Span<byte> entryHeader = stackalloc byte[12];
+        byte[] walMac;
 
-        byte[] walMac = HMACSHA256.HashData(_headerMacKey.Bytes, walBody);
-
-        // Step 1: Durably commit the entire multi-chunk FVTX transaction journal BEFORE touching .fvb
+        // Step 1: Durably commit the FVTX transaction journal BEFORE touching .fvb
+        using (var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, _headerMacKey.Bytes))
         using (var walStream = new FileStream(_walPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
         {
-            walStream.Write(walBody);
+            hmac.AppendData(walHeader);
+            walStream.Write(walHeader);
+
+            foreach (var e in entries)
+            {
+                BinaryPrimitives.WriteInt64LittleEndian(entryHeader[..8], e.ChunkIndex);
+                BinaryPrimitives.WriteInt32LittleEndian(entryHeader.Slice(8, 4), e.EncryptedRecord.Length);
+                hmac.AppendData(entryHeader);
+                hmac.AppendData(e.EncryptedRecord);
+                walStream.Write(entryHeader);
+                walStream.Write(e.EncryptedRecord);
+            }
+
+            walMac = hmac.GetHashAndReset();
             walStream.Write(walMac);
             walStream.Flush(flushToDisk: true);
         }
@@ -445,11 +493,11 @@ public sealed class ChunkedFileStore : IDisposable
         for (int i = 0; i < entries.Count; i++)
         {
             var e = entries[i];
-            long diskOffset = HeaderSize + e.ChunkIndex * EncryptedChunkStride;
+            long diskOffset = HeaderSize + e.ChunkIndex * (long)EncryptedChunkStride;
             if (_stream.Position != diskOffset)
                 _stream.Seek(diskOffset, SeekOrigin.Begin);
             _stream.Write(e.EncryptedRecord);
-            onAfterChunkApplied?.Invoke(i);
+            onAfterChunkApplied?.Invoke(chunkEventOffset + i);
         }
 
         // Step 3: Write authenticated header & adjust physical length if shrinking, then flush once
@@ -502,24 +550,24 @@ public sealed class ChunkedFileStore : IDisposable
         }
 
         // Validate all entries before replaying any
-        int cursor = 32;
+        long cursor = 32;
         var parsed = new List<(long ChunkIndex, int Offset, int Len)>(entryCount);
         for (int i = 0; i < entryCount; i++)
         {
-            if (cursor + 12 > bodyLen)
+            if (cursor + 12L > bodyLen)
             {
                 File.Delete(walPath);
                 return;
             }
-            long chunkIdx = BinaryPrimitives.ReadInt64LittleEndian(wal.AsSpan(cursor, 8));
-            int recLen = BinaryPrimitives.ReadInt32LittleEndian(wal.AsSpan(cursor + 8, 4));
-            if (chunkIdx < 0 || recLen < ChunkOverhead || cursor + 12 + recLen > bodyLen)
+            long chunkIdx = BinaryPrimitives.ReadInt64LittleEndian(wal.AsSpan((int)cursor, 8));
+            int recLen = BinaryPrimitives.ReadInt32LittleEndian(wal.AsSpan((int)cursor + 8, 4));
+            if (chunkIdx < 0 || recLen < ChunkOverhead || cursor + 12L + recLen > bodyLen)
             {
                 File.Delete(walPath);
                 return;
             }
-            parsed.Add((chunkIdx, cursor + 12, recLen));
-            cursor += 12 + recLen;
+            parsed.Add((chunkIdx, (int)(cursor + 12), recLen));
+            cursor += 12L + recLen;
         }
 
         if (cursor != bodyLen)
@@ -531,7 +579,7 @@ public sealed class ChunkedFileStore : IDisposable
         // Replay all entries idempotently onto .fvb
         foreach (var (chunkIdx, off, len) in parsed)
         {
-            long diskOffset = HeaderSize + chunkIdx * EncryptedChunkStride;
+            long diskOffset = HeaderSize + chunkIdx * (long)EncryptedChunkStride;
             blobStream.Seek(diskOffset, SeekOrigin.Begin);
             blobStream.Write(wal, off, len);
         }
@@ -552,7 +600,7 @@ public sealed class ChunkedFileStore : IDisposable
         if (expectedPlainLen <= 0)
             return Array.Empty<byte>();
 
-        long diskOffset = HeaderSize + chunkIndex * EncryptedChunkStride;
+        long diskOffset = HeaderSize + chunkIndex * (long)EncryptedChunkStride;
         int diskLen = ChunkOverhead + expectedPlainLen;
         byte[] raw = new byte[diskLen];
 
@@ -580,13 +628,13 @@ public sealed class ChunkedFileStore : IDisposable
         long fullChunks = logicalLength / PlaintextChunkSize;
         int tail = (int)(logicalLength % PlaintextChunkSize);
         return tail == 0
-            ? HeaderSize + fullChunks * EncryptedChunkStride
-            : HeaderSize + fullChunks * EncryptedChunkStride + ChunkOverhead + tail;
+            ? HeaderSize + fullChunks * (long)EncryptedChunkStride
+            : HeaderSize + fullChunks * (long)EncryptedChunkStride + ChunkOverhead + tail;
     }
 
     private static int GetChunkPlaintextLength(long chunkIndex, long logicalLength)
     {
-        long chunkStart = chunkIndex * PlaintextChunkSize;
+        long chunkStart = chunkIndex * (long)PlaintextChunkSize;
         return chunkStart >= logicalLength ? 0 : (int)Math.Min(PlaintextChunkSize, logicalLength - chunkStart);
     }
 
