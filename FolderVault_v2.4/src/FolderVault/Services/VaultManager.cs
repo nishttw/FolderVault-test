@@ -195,12 +195,18 @@ public sealed class VaultManager : IDisposable
         {
             try
             {
-                using var fs = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                throw new UnauthorizedAccessException(
+                    $"Cannot protect folder because access to '{Path.GetFileName(file)}' ({file}) was denied. Check permissions on this file and try again.",
+                    ex);
             }
             catch (IOException ex)
             {
                 throw new IOException(
-                    $"Cannot protect folder because '{Path.GetFileName(file)}' is currently open in another application. Close all open files in this folder and try again.",
+                    $"Cannot protect folder because '{Path.GetFileName(file)}' ({file}) is currently open in another application. Close all open files in this folder and try again.",
                     ex);
             }
         }
@@ -1374,21 +1380,37 @@ public sealed class VaultManager : IDisposable
                         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                         string blobPath = Path.Combine(vm.VaultStoreDirectory, "blobs", fileEntry.BlobId.ToString("N") + ".fvb");
 
-                        using var store = ChunkedFileStore.OpenExisting(blobPath, fileEntry.BlobId, contentRootKey, expectedManifestLength: null);
-                        if (store.LogicalLength != fileEntry.PlaintextSize)
+                        using (var store = ChunkedFileStore.OpenExisting(blobPath, fileEntry.BlobId, contentRootKey, expectedManifestLength: null))
                         {
-                            Trace.TraceInformation($"Unprotect reconciliation: '{fileEntry.VirtualPath}' index size ({fileEntry.PlaintextSize}) differed from authenticated FVB2 header ({store.LogicalLength}).");
+                            if (store.LogicalLength != fileEntry.PlaintextSize)
+                            {
+                                Trace.TraceInformation($"Unprotect reconciliation: '{fileEntry.VirtualPath}' index size ({fileEntry.PlaintextSize}) differed from authenticated FVB2 header ({store.LogicalLength}).");
+                            }
+                            using (var dest = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None))
+                            {
+                                long offset = 0;
+                                while (offset < store.LogicalLength)
+                                {
+                                    int n = store.Read(offset, buf);
+                                    if (n <= 0) break;
+                                    dest.Write(buf, 0, n);
+                                    offset += n;
+                                }
+                                dest.Flush(flushToDisk: true);
+                            }
                         }
-                        using var dest = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None);
-                        long offset = 0;
-                        while (offset < store.LogicalLength)
-                        {
-                            int n = store.Read(offset, buf);
-                            if (n <= 0) break;
-                            dest.Write(buf, 0, n);
-                            offset += n;
-                        }
-                        dest.Flush(flushToDisk: true);
+
+                        if (fileEntry.CreationTimeUtcFileTime > 0)
+                            try { File.SetCreationTimeUtc(target, DateTime.FromFileTimeUtc(fileEntry.CreationTimeUtcFileTime)); } catch { }
+                        if (fileEntry.LastWriteTimeUtcFileTime > 0)
+                            try { File.SetLastWriteTimeUtc(target, DateTime.FromFileTimeUtc(fileEntry.LastWriteTimeUtcFileTime)); } catch { }
+                        if (fileEntry.LastAccessTimeUtcFileTime > 0)
+                            try { File.SetLastAccessTimeUtc(target, DateTime.FromFileTimeUtc(fileEntry.LastAccessTimeUtcFileTime)); } catch { }
+
+                        FileAttributes restoredAttrs = (FileAttributes)fileEntry.FileAttributes
+                            & (FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System | FileAttributes.Archive);
+                        if (restoredAttrs != 0)
+                            File.SetAttributes(target, restoredAttrs);
                     }
                 }
                 finally
@@ -1410,7 +1432,12 @@ public sealed class VaultManager : IDisposable
         }
         catch
         {
-            try { if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, recursive: true); } catch { }
+            try
+            {
+                if (Directory.Exists(stagingDir))
+                    BestEffortDelete.DeleteDirectoryRecursive(stagingDir, bestEffortOverwriteForHdd: false);
+            }
+            catch { }
             throw;
         }
         finally
