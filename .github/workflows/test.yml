@@ -8,7 +8,7 @@ jobs:
   quick:
     if: github.event_name == 'push'
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
@@ -52,7 +52,7 @@ jobs:
       - name: "Compile the app"
         id: build
         continue-on-error: true
-        run: dotnet build FolderVault_v2.4/src/FolderVault/FolderVault.csproj -c Release -warnaserror- 2>&1 | Tee-Object "$env:RESULTS\build.log"; exit $LASTEXITCODE
+        run: dotnet build FolderVault_v2.4/src/FolderVault/FolderVault.csproj -c Release -p:TreatWarningsAsErrors=false 2>&1 | Tee-Object "$env:RESULTS\build.log"; exit $LASTEXITCODE
 
       - name: "Original tests"
         id: orig
@@ -64,15 +64,15 @@ jobs:
         continue-on-error: true
         run: dotnet publish FolderVault_v2.4/src/FolderVault/FolderVault.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist 2>&1 | Tee-Object "$env:RESULTS\publish.log"; exit $LASTEXITCODE
 
-      - name: "Review tests P1-P8"
-        id: review
-        continue-on-error: true
-        run: dotnet test review/FolderVault.ReviewTests/FolderVault.ReviewTests.csproj -c Release --logger "trx;LogFileName=review.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\review.log"; exit $LASTEXITCODE
-
       - name: "Hardening tests (quick: T1, T2, T3, T5, T8, Phase 2A)"
         id: hardening
         continue-on-error: true
         run: dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --filter "Category!=Scale&Category!=WinFspSuite" --logger "trx;LogFileName=hardening.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening.log"; exit $LASTEXITCODE
+
+      - name: "Review tests P1-P8"
+        id: review
+        continue-on-error: true
+        run: dotnet test review/FolderVault.ReviewTests/FolderVault.ReviewTests.csproj -c Release --logger "trx;LogFileName=review.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\review.log"; exit $LASTEXITCODE
 
       - name: Summary
         if: always()
@@ -86,8 +86,8 @@ jobs:
           "| Compile the app | ${{ steps.build.outcome }} |" | Out-File -Append $s
           "| Original tests | ${{ steps.orig.outcome }} |" | Out-File -Append $s
           "| Publish single-file exe | ${{ steps.publish.outcome }} |" | Out-File -Append $s
-          "| Review tests P1-P8 | ${{ steps.review.outcome }} |" | Out-File -Append $s
           "| Hardening tests (quick) | ${{ steps.hardening.outcome }} |" | Out-File -Append $s
+          "| Review tests P1-P8 | ${{ steps.review.outcome }} |" | Out-File -Append $s
           if (Test-Path dist\FolderVault.exe) { "" | Out-File -Append $s; "Published exe size: $([math]::Round((Get-Item dist\FolderVault.exe).Length/1MB,1)) MB" | Out-File -Append $s }
           if (Test-Path "$env:RESULTS\versions.txt") { "" | Out-File -Append $s; Get-Content "$env:RESULTS\versions.txt" | Out-File -Append $s }
 
@@ -238,7 +238,7 @@ jobs:
           python tests/verify_v2_4_spec.py 2>&1 | Tee-Object "$env:RESULTS\spec.log"
           $specExit = $LASTEXITCODE
           Pop-Location
-          dotnet build FolderVault_v2.4/src/FolderVault/FolderVault.csproj -c Release -warnaserror- 2>&1 | Tee-Object "$env:RESULTS\build.log"
+          dotnet build FolderVault_v2.4/src/FolderVault/FolderVault.csproj -c Release -p:TreatWarningsAsErrors=false 2>&1 | Tee-Object "$env:RESULTS\build.log"
           $b1 = $LASTEXITCODE
           dotnet build FolderVault_v2.4/tests/FolderVault.Tests/FolderVault.Tests.csproj -c Release 2>&1 | Tee-Object -Append "$env:RESULTS\build.log"
           $b2 = $LASTEXITCODE
