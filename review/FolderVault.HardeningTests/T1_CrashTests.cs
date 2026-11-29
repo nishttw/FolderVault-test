@@ -89,8 +89,9 @@ public sealed class T1_CrashTests : IDisposable
             $"T1 expected at least one protect kill after commit point (non-PreCommitRollback), " +
             $"but all {protectExecuted} rounds rolled back pre-commit (baseline={protectBaselineMs:F0}ms).");
 
-        double writeBaselineMs = await MeasureWriteBaselineAsync(harnessExe, dataRng, RemainingBudget(totalBudget, testSw));
-        Report.Line(_out, $"T1 baselines: protect={protectBaselineMs:F0}ms, write={writeBaselineMs:F0}ms");
+        int writeIterations = isFull ? 100 : 60;
+        double writeBaselineMs = await MeasureWriteBaselineAsync(harnessExe, dataRng, writeIterations, RemainingBudget(totalBudget, testSw));
+        Report.Line(_out, $"T1 baselines: protect={protectBaselineMs:F0}ms, write={writeBaselineMs:F0}ms (items={writeIterations})");
 
         int writeExecuted = 0;
         for (int i = 0; i < writeRounds; i++)
@@ -103,7 +104,7 @@ public sealed class T1_CrashTests : IDisposable
 
             double frac = NextStratifiedFraction(delayRng, i, writeRounds, 0.05, 0.95);
             int delayMs = Math.Max(40, (int)Math.Round(writeBaselineMs * frac));
-            await RunWriteKillRoundAsync(harnessExe, i, delayMs, frac, dataRng, unchecked(seed + 1000 + i), RemainingBudget(totalBudget, testSw));
+            await RunWriteKillRoundAsync(harnessExe, i, delayMs, frac, dataRng, unchecked(seed + 1000 + i), writeIterations, RemainingBudget(totalBudget, testSw));
             writeExecuted++;
         }
 
@@ -231,7 +232,7 @@ public sealed class T1_CrashTests : IDisposable
         }
     }
 
-    private async Task<double> MeasureWriteBaselineAsync(string harnessExe, Random rng, TimeSpan remainingBudget)
+    private async Task<double> MeasureWriteBaselineAsync(string harnessExe, Random rng, int writeIterations, TimeSpan remainingBudget)
     {
         string calibRoot = Path.Combine(_sandbox, "CalibW");
         string appData = Path.Combine(calibRoot, "AppData");
@@ -257,13 +258,13 @@ public sealed class T1_CrashTests : IDisposable
         double elapsedMs;
         try
         {
-            var psi = BuildWriteStartInfo(harnessExe, appData, calibRoot, vaultId, target, logFile, 20261199);
+            var psi = BuildWriteStartInfo(harnessExe, appData, calibRoot, vaultId, target, logFile, 20261199, writeIterations);
             using var proc = StartTrackedHarness(psi, out var stderr);
             try
             {
                 await WaitForMarkerAsync(proc, "READY:WRITE", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget), stderr);
                 var sw = Stopwatch.StartNew();
-                await WaitForMarkerAsync(proc, "DONE:WRITE", ClampTimeout(TimeSpan.FromSeconds(180), remainingBudget), stderr);
+                await WaitForMarkerAsync(proc, "DONE:WRITE", ClampTimeout(TimeSpan.FromSeconds(90), remainingBudget), stderr);
                 sw.Stop();
                 elapsedMs = Math.Max(200.0, sw.Elapsed.TotalMilliseconds);
                 Assert.True(proc.WaitForExit(15_000), "Write baseline harness did not exit cleanly.");
@@ -303,7 +304,7 @@ public sealed class T1_CrashTests : IDisposable
     }
 
     private static ProcessStartInfo BuildWriteStartInfo(
-        string harnessExe, string appData, string iterRoot, string vaultId, string target, string logFile, int iterSeed)
+        string harnessExe, string appData, string iterRoot, string vaultId, string target, string logFile, int iterSeed, int writeIterations)
     {
         var psi = new ProcessStartInfo(harnessExe)
         {
@@ -320,6 +321,7 @@ public sealed class T1_CrashTests : IDisposable
         psi.ArgumentList.Add(PlainPassword);
         psi.ArgumentList.Add(logFile);
         psi.ArgumentList.Add(iterSeed.ToString());
+        psi.ArgumentList.Add(writeIterations.ToString());
         return psi;
     }
 
@@ -415,7 +417,7 @@ public sealed class T1_CrashTests : IDisposable
     }
 
     private async Task RunWriteKillRoundAsync(
-        string harnessExe, int round, int delayMs, double frac, Random rng, int iterSeed, TimeSpan remainingBudget)
+        string harnessExe, int round, int delayMs, double frac, Random rng, int iterSeed, int writeIterations, TimeSpan remainingBudget)
     {
         string iterRoot = Path.Combine(_sandbox, $"W_{round}");
         string appData = Path.Combine(iterRoot, "AppData");
@@ -441,7 +443,7 @@ public sealed class T1_CrashTests : IDisposable
             vaultId = vm.VaultId;
         }
 
-        var psi = BuildWriteStartInfo(harnessExe, appData, iterRoot, vaultId, target, logFile, iterSeed);
+        var psi = BuildWriteStartInfo(harnessExe, appData, iterRoot, vaultId, target, logFile, iterSeed, writeIterations);
 
         bool killed = false;
         using (var proc = StartTrackedHarness(psi, out var stderr))

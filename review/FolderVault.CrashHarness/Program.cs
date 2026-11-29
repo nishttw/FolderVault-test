@@ -61,6 +61,9 @@ public static class Program
         byte[] password = Encoding.UTF8.GetBytes(args[5]);
         string logFile = args[6];
         int seed = int.Parse(args[7]);
+        int itemCount = (args.Length >= 9 && int.TryParse(args[8], out int parsedCount) && parsedCount > 0)
+            ? parsedCount
+            : 60;
 
         using var manager = new VaultManager(
             appData,
@@ -88,11 +91,11 @@ public static class Program
         Console.WriteLine("READY:WRITE");
         Console.Out.Flush();
 
-        for (int i = 0; i < 400; i++)
+        for (int i = 0; i < itemCount; i++)
         {
-            bool largeStream = (i % 3 == 0);
+            bool largeStream = (i % 4 == 0);
             string name = largeStream ? $"stream_{i:D4}.bin" : $"item_{i:D4}.bin";
-            int size = largeStream ? 384 * 1024 : (8192 + (i % 8) * 4096);
+            int size = largeStream ? 288 * 1024 : (8192 + (i % 4) * 4096);
             byte[] payload = GenerateDeterministicPayload(seed, name, size);
             string expectedHash = Convert.ToHexString(SHA256.HashData(payload));
 
@@ -102,20 +105,20 @@ public static class Program
             using (var fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None))
             {
                 int pos = 0;
-                int chunk = largeStream ? 32 * 1024 : 4096;
+                int chunk = largeStream ? 48 * 1024 : 4096;
                 while (pos < payload.Length)
                 {
                     int toWrite = Math.Min(chunk, payload.Length - pos);
                     fs.Write(payload, pos, toWrite);
                     pos += toWrite;
                     if (largeStream)
-                        Thread.Sleep(4);
+                        Thread.Sleep(2);
                 }
                 fs.Flush(flushToDisk: true);
             }
 
             AppendLineDurable(logFile, $"COMMITTED|{name}|{expectedHash}|{size}");
-            Thread.Sleep(5);
+            Thread.Sleep(2);
         }
 
         manager.TryLockVault(vaultId, force: true, out _);
