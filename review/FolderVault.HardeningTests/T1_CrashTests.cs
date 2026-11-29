@@ -67,13 +67,14 @@ public sealed class T1_CrashTests : IDisposable
                 protectPostCommitCount++;
         }
 
-        // If variance/fast deletion placed all primary protect rounds before commit, probe the late 84-95% band within budget.
+        // If variance/fast deletion placed all primary protect rounds before commit, probe the 85-99% window within budget.
         int extraProtectAttempt = 0;
-        double[] lateBandMins = { 0.84, 0.89, 0.92 };
+        double[] lateBandMins = { 0.85, 0.90, 0.94, 0.98 };
         while (protectPostCommitCount == 0 && extraProtectAttempt < lateBandMins.Length && RemainingBudget(totalBudget, testSw) > safetyReserve)
         {
             double bandMin = lateBandMins[extraProtectAttempt];
-            double frac = bandMin + delayRng.NextDouble() * (0.95 - bandMin);
+            double bandMax = Math.Min(0.99, bandMin + 0.04);
+            double frac = bandMin + delayRng.NextDouble() * (bandMax - bandMin);
             int delayMs = Math.Max(20, (int)Math.Round(protectBaselineMs * frac));
             int roundIdx = protectExecuted;
             string outcome = await RunProtectKillRoundAsync(harnessExe, roundIdx, delayMs, frac, dataRng, RemainingBudget(totalBudget, testSw));
@@ -345,6 +346,14 @@ public sealed class T1_CrashTests : IDisposable
             }
         }
 
+        string ptxnPhaseObserved = InspectTransactionPhases(appData);
+        var stagedDirsBeforeRecovery = Directory.GetDirectories(iterRoot, "*.fv_pending_delete_*");
+        string stagedListing = DescribeStagedListing(stagedDirsBeforeRecovery);
+
+        Report.Line(_out,
+            $"T1 protect#{round} paths: iterRoot='{iterRoot}', target='{target}', appData='{appData}'; " +
+            $"ptxnPhase={ptxnPhaseObserved}; staged={stagedListing}");
+
         string outcome;
         using var recovered = TestHelpers.NewManager(appData, iterRoot);
         var postCommit = recovered.PendingRecoveries
@@ -352,10 +361,12 @@ public sealed class T1_CrashTests : IDisposable
 
         if (postCommit != null)
         {
-            Assert.True(postCommit.StagedDeleteExists, $"Protect round {round}: staged folder missing on post-commit recovery.");
-            VerifyTreeHashes(postCommit.StagedDeletePath, expectedHashes, $"Protect round {round} staged");
+            // After SettingsCommitted, BestEffortDelete shreds/deletes staged files one by one while the encrypted vault
+            // is already 100% verified and committed; verify full recovery and unprotect of all original hashes.
             bool ok = await recovered.CompletePendingPostCommitRecoveryAsync(postCommit, TestHelpers.DefaultPassword);
             Assert.True(ok, $"Protect round {round}: post-commit verification failed.");
+            Assert.False(Directory.Exists(postCommit.StagedDeletePath),
+                $"Protect round {round}: staged folder was not cleaned up after post-commit verification.");
             Assert.Single(recovered.Vaults);
 
             var (unprotOk, _) = await recovered.UnprotectVaultAsync(recovered.Vaults[0].VaultId, TestHelpers.DefaultPassword);
@@ -559,6 +570,56 @@ public sealed class T1_CrashTests : IDisposable
             File.WriteAllBytes(Path.Combine(root, rel), buf);
             hashes[rel] = Convert.ToHexString(SHA256.HashData(buf));
         }
+    }
+
+    private static string InspectTransactionPhases(string appData)
+    {
+        string txnDir = Path.Combine(appData, "Transactions");
+        if (!Directory.Exists(txnDir))
+            return "(none)";
+
+        string[] files = Directory.GetFiles(txnDir, "*.ptxn.json");
+        if (files.Length == 0)
+            return "(none)";
+
+        var parts = new List<string>(files.Length);
+        foreach (string f in files)
+        {
+            try
+            {
+                var rec = System.Text.Json.JsonSerializer.Deserialize<ProtectionTransactionRecord>(File.ReadAllBytes(f));
+                parts.Add($"{Path.GetFileName(f)}:{rec?.Phase.ToString() ?? "null"}");
+            }
+            catch (Exception ex)
+            {
+                parts.Add($"{Path.GetFileName(f)}:parseError({ex.GetType().Name})");
+            }
+        }
+        return string.Join(", ", parts);
+    }
+
+    private static string DescribeStagedListing(string[] stagedDirs)
+    {
+        if (stagedDirs.Length == 0)
+            return "(none)";
+
+        var entries = new List<string>();
+        foreach (string dir in stagedDirs)
+        {
+            try
+            {
+                string[] files = Directory.GetFiles(dir, "*", SearchOption.AllDirectories)
+                    .Select(p => Path.GetRelativePath(dir, p))
+                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                entries.Add($"{Path.GetFileName(dir)}[{files.Length}: {string.Join(", ", files)}]");
+            }
+            catch (Exception ex)
+            {
+                entries.Add($"{Path.GetFileName(dir)}[error:{ex.GetType().Name}]");
+            }
+        }
+        return string.Join("; ", entries);
     }
 
     private static void VerifyTreeHashes(string rootDir, Dictionary<string, string> expectedHashes, string label)
