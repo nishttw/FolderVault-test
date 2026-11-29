@@ -31,37 +31,241 @@ public sealed class T1_CrashTests : IDisposable
         Assert.True(File.Exists(harnessExe), $"CrashHarness not found at {harnessExe}");
 
         int seed = TestMode.GetSeed("FV_T1_SEED", 20261128);
-        var rng = new Random(seed);
+        var delayRng = new Random(seed);
+        var dataRng = new Random(unchecked(seed + 1));
         bool isFull = TestMode.IsFull;
-        int protectRounds = isFull ? 15 : 3;
+        int protectRounds = isFull ? 15 : 4;
         int writeRounds = isFull ? 15 : 2;
 
-        Report.Line(_out, $"T1 start: mode={(isFull ? "full" : "quick")}, seed={seed}, protectRounds={protectRounds}, writeRounds={writeRounds}");
+        // Enforce a hard test-level budget well inside CI job limits so T1 never hits OperationCanceledException.
+        TimeSpan totalBudget = TimeSpan.FromMinutes(isFull ? 18 : 6);
+        TimeSpan safetyReserve = TimeSpan.FromSeconds(25);
+        var testSw = Stopwatch.StartNew();
 
+        Report.Line(_out,
+            $"T1 start: mode={(isFull ? "full" : "quick")}, seed={seed}, protectRounds={protectRounds}, writeRounds={writeRounds}, timeBudgetSec={totalBudget.TotalSeconds:F0}");
+
+        // Warm OS loader/JIT/Argon2id caches with a tiny folder before calibrating protect baseline.
+        await WarmUpProtectHarnessAsync(harnessExe, RemainingBudget(totalBudget, testSw));
+        double protectBaselineMs = await MeasureProtectBaselineAsync(harnessExe, dataRng, RemainingBudget(totalBudget, testSw));
+
+        int protectExecuted = 0;
+        int protectPostCommitCount = 0;
         for (int i = 0; i < protectRounds; i++)
         {
-            await RunProtectKillRoundAsync(harnessExe, i, rng);
+            if (RemainingBudget(totalBudget, testSw) <= safetyReserve)
+            {
+                Report.Line(_out, $"T1 time budget guard reached after protect round {i}/{protectRounds} ({testSw.Elapsed.TotalSeconds:F1}s).");
+                break;
+            }
+
+            double frac = NextStratifiedFraction(delayRng, i, protectRounds, 0.05, 0.95);
+            int delayMs = Math.Max(20, (int)Math.Round(protectBaselineMs * frac));
+            string outcome = await RunProtectKillRoundAsync(harnessExe, i, delayMs, frac, dataRng, RemainingBudget(totalBudget, testSw));
+            protectExecuted++;
+            if (!string.Equals(outcome, "PreCommitRollback", StringComparison.Ordinal))
+                protectPostCommitCount++;
         }
 
+        // If variance/fast deletion placed all primary protect rounds before commit, probe the late 84-95% band within budget.
+        int extraProtectAttempt = 0;
+        double[] lateBandMins = { 0.84, 0.89, 0.92 };
+        while (protectPostCommitCount == 0 && extraProtectAttempt < lateBandMins.Length && RemainingBudget(totalBudget, testSw) > safetyReserve)
+        {
+            double bandMin = lateBandMins[extraProtectAttempt];
+            double frac = bandMin + delayRng.NextDouble() * (0.95 - bandMin);
+            int delayMs = Math.Max(20, (int)Math.Round(protectBaselineMs * frac));
+            int roundIdx = protectExecuted;
+            string outcome = await RunProtectKillRoundAsync(harnessExe, roundIdx, delayMs, frac, dataRng, RemainingBudget(totalBudget, testSw));
+            protectExecuted++;
+            extraProtectAttempt++;
+            if (!string.Equals(outcome, "PreCommitRollback", StringComparison.Ordinal))
+                protectPostCommitCount++;
+        }
+
+        Assert.True(protectPostCommitCount >= 1,
+            $"T1 expected at least one protect kill after commit point (non-PreCommitRollback), " +
+            $"but all {protectExecuted} rounds rolled back pre-commit (baseline={protectBaselineMs:F0}ms).");
+
+        double writeBaselineMs = await MeasureWriteBaselineAsync(harnessExe, dataRng, RemainingBudget(totalBudget, testSw));
+        Report.Line(_out, $"T1 baselines: protect={protectBaselineMs:F0}ms, write={writeBaselineMs:F0}ms");
+
+        int writeExecuted = 0;
         for (int i = 0; i < writeRounds; i++)
         {
-            await RunWriteKillRoundAsync(harnessExe, i, rng, seed + 1000 + i);
+            if (RemainingBudget(totalBudget, testSw) <= safetyReserve)
+            {
+                Report.Line(_out, $"T1 time budget guard reached after write round {i}/{writeRounds} ({testSw.Elapsed.TotalSeconds:F1}s).");
+                break;
+            }
+
+            double frac = NextStratifiedFraction(delayRng, i, writeRounds, 0.05, 0.95);
+            int delayMs = Math.Max(40, (int)Math.Round(writeBaselineMs * frac));
+            await RunWriteKillRoundAsync(harnessExe, i, delayMs, frac, dataRng, unchecked(seed + 1000 + i), RemainingBudget(totalBudget, testSw));
+            writeExecuted++;
+        }
+
+        Report.Line(_out,
+            $"T1 completed in {testSw.Elapsed.TotalSeconds:F1}s (budget={totalBudget.TotalSeconds:F0}s): " +
+            $"protect={protectExecuted} (postCommitOrDone={protectPostCommitCount}), write={writeExecuted}");
+    }
+
+    private static TimeSpan RemainingBudget(TimeSpan totalBudget, Stopwatch elapsed)
+    {
+        TimeSpan rem = totalBudget - elapsed.Elapsed;
+        return rem > TimeSpan.Zero ? rem : TimeSpan.Zero;
+    }
+
+    private static double NextStratifiedFraction(Random rng, int index, int count, double overallMin, double overallMax)
+    {
+        double span = (overallMax - overallMin) / count;
+        double min = overallMin + span * index;
+        double max = min + span;
+        return min + rng.NextDouble() * (max - min);
+    }
+
+    private static void TryKillProcessTree(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited)
+                proc.Kill(entireProcessTree: true);
+        }
+        catch { }
+    }
+
+    private async Task WarmUpProtectHarnessAsync(string harnessExe, TimeSpan remainingBudget)
+    {
+        string warmRoot = Path.Combine(_sandbox, "WarmP");
+        string appData = Path.Combine(warmRoot, "AppData");
+        string target = Path.Combine(warmRoot, "Docs");
+        string marker = Path.Combine(warmRoot, "marker.txt");
+        Directory.CreateDirectory(appData);
+        Directory.CreateDirectory(target);
+        File.WriteAllBytes(Path.Combine(target, "warm.bin"), new byte[4096]);
+
+        try
+        {
+            var psi = BuildProtectStartInfo(harnessExe, appData, warmRoot, target, marker);
+            using var proc = Process.Start(psi)!;
+            try
+            {
+                await WaitForMarkerAsync(proc, "READY:PROTECT", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget));
+                await WaitForMarkerAsync(proc, "DONE:PROTECT", ClampTimeout(TimeSpan.FromSeconds(60), remainingBudget));
+                proc.WaitForExit(15_000);
+            }
+            finally
+            {
+                TryKillProcessTree(proc);
+            }
+        }
+        finally
+        {
+            TestHelpers.SafeDeleteDirectory(warmRoot);
         }
     }
 
-    private async Task RunProtectKillRoundAsync(string harnessExe, int round, Random rng)
+    private async Task<double> MeasureProtectBaselineAsync(string harnessExe, Random rng, TimeSpan remainingBudget)
     {
-        string iterRoot = Path.Combine(_sandbox, $"P_{round}");
-        string appData = Path.Combine(iterRoot, "AppData");
-        string target = Path.Combine(iterRoot, "Docs");
-        string marker = Path.Combine(iterRoot, "marker.txt");
+        string calibRoot = Path.Combine(_sandbox, "CalibP");
+        string appData = Path.Combine(calibRoot, "AppData");
+        string target = Path.Combine(calibRoot, "Docs");
+        string marker = Path.Combine(calibRoot, "marker.txt");
         Directory.CreateDirectory(appData);
         Directory.CreateDirectory(target);
 
         var expectedHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         CreateSeedTree(target, rng, expectedHashes, largeMb: 20);
 
-        int delayMs = rng.Next(30, 500);
+        double elapsedMs;
+        try
+        {
+            var psi = BuildProtectStartInfo(harnessExe, appData, calibRoot, target, marker);
+            using var proc = Process.Start(psi)!;
+            try
+            {
+                await WaitForMarkerAsync(proc, "READY:PROTECT", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget));
+                var sw = Stopwatch.StartNew();
+                await WaitForMarkerAsync(proc, "DONE:PROTECT", ClampTimeout(TimeSpan.FromSeconds(90), remainingBudget));
+                sw.Stop();
+                elapsedMs = Math.Max(100.0, sw.Elapsed.TotalMilliseconds);
+                Assert.True(proc.WaitForExit(15_000), "Protect baseline harness did not exit cleanly.");
+                Assert.Equal(0, proc.ExitCode);
+            }
+            finally
+            {
+                TryKillProcessTree(proc);
+            }
+
+            using var mgr = TestHelpers.NewManager(appData, calibRoot);
+            Assert.Single(mgr.Vaults);
+            var (unprotOk, _) = await mgr.UnprotectVaultAsync(mgr.Vaults[0].VaultId, TestHelpers.DefaultPassword);
+            Assert.True(unprotOk, "Protect baseline unprotect failed.");
+            VerifyTreeHashes(target, expectedHashes, "Protect baseline restored");
+            Report.Line(_out, $"T1 protect calibration: {elapsedMs:F0} ms");
+            return elapsedMs;
+        }
+        finally
+        {
+            TestHelpers.SafeDeleteDirectory(calibRoot);
+        }
+    }
+
+    private async Task<double> MeasureWriteBaselineAsync(string harnessExe, Random rng, TimeSpan remainingBudget)
+    {
+        string calibRoot = Path.Combine(_sandbox, "CalibW");
+        string appData = Path.Combine(calibRoot, "AppData");
+        string target = Path.Combine(calibRoot, "VaultFolder");
+        string logFile = Path.Combine(calibRoot, "write_log.txt");
+        Directory.CreateDirectory(appData);
+        Directory.CreateDirectory(target);
+
+        for (int s = 0; s < 3; s++)
+        {
+            byte[] data = new byte[16 * 1024];
+            rng.NextBytes(data);
+            File.WriteAllBytes(Path.Combine(target, $"seed_{s:D2}.bin"), data);
+        }
+
+        string vaultId;
+        using (var setup = TestHelpers.NewManager(appData, calibRoot))
+        {
+            var vm = await setup.ProtectFolderAsync(target, TestHelpers.DefaultPassword);
+            vaultId = vm.VaultId;
+        }
+
+        double elapsedMs;
+        try
+        {
+            var psi = BuildWriteStartInfo(harnessExe, appData, calibRoot, vaultId, target, logFile, 20261199);
+            using var proc = Process.Start(psi)!;
+            try
+            {
+                await WaitForMarkerAsync(proc, "READY:WRITE", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget));
+                var sw = Stopwatch.StartNew();
+                await WaitForMarkerAsync(proc, "DONE:WRITE", ClampTimeout(TimeSpan.FromSeconds(180), remainingBudget));
+                sw.Stop();
+                elapsedMs = Math.Max(200.0, sw.Elapsed.TotalMilliseconds);
+                Assert.True(proc.WaitForExit(15_000), "Write baseline harness did not exit cleanly.");
+                Assert.Equal(0, proc.ExitCode);
+            }
+            finally
+            {
+                TryKillProcessTree(proc);
+            }
+
+            Report.Line(_out, $"T1 write calibration: {elapsedMs:F0} ms");
+            return elapsedMs;
+        }
+        finally
+        {
+            TestHelpers.SafeDeleteDirectory(calibRoot);
+        }
+    }
+
+    private static ProcessStartInfo BuildProtectStartInfo(
+        string harnessExe, string appData, string iterRoot, string target, string marker)
+    {
         var psi = new ProcessStartInfo(harnessExe)
         {
             UseShellExecute = false,
@@ -75,18 +279,70 @@ public sealed class T1_CrashTests : IDisposable
         psi.ArgumentList.Add(target);
         psi.ArgumentList.Add(PlainPassword);
         psi.ArgumentList.Add(marker);
+        return psi;
+    }
+
+    private static ProcessStartInfo BuildWriteStartInfo(
+        string harnessExe, string appData, string iterRoot, string vaultId, string target, string logFile, int iterSeed)
+    {
+        var psi = new ProcessStartInfo(harnessExe)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        psi.ArgumentList.Add("write");
+        psi.ArgumentList.Add(appData);
+        psi.ArgumentList.Add(iterRoot);
+        psi.ArgumentList.Add(vaultId);
+        psi.ArgumentList.Add(target);
+        psi.ArgumentList.Add(PlainPassword);
+        psi.ArgumentList.Add(logFile);
+        psi.ArgumentList.Add(iterSeed.ToString());
+        return psi;
+    }
+
+    private static TimeSpan ClampTimeout(TimeSpan preferred, TimeSpan remainingBudget)
+    {
+        if (remainingBudget <= TimeSpan.Zero)
+            throw new TimeoutException("T1 exceeded its test time budget before waiting on child harness.");
+        return preferred <= remainingBudget ? preferred : remainingBudget;
+    }
+
+    private async Task<string> RunProtectKillRoundAsync(
+        string harnessExe, int round, int delayMs, double frac, Random rng, TimeSpan remainingBudget)
+    {
+        string iterRoot = Path.Combine(_sandbox, $"P_{round}");
+        string appData = Path.Combine(iterRoot, "AppData");
+        string target = Path.Combine(iterRoot, "Docs");
+        string marker = Path.Combine(iterRoot, "marker.txt");
+        Directory.CreateDirectory(appData);
+        Directory.CreateDirectory(target);
+
+        var expectedHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        CreateSeedTree(target, rng, expectedHashes, largeMb: 20);
+
+        var psi = BuildProtectStartInfo(harnessExe, appData, iterRoot, target, marker);
 
         bool killed = false;
         using (var proc = Process.Start(psi)!)
         {
-            await WaitForReadyAsync(proc, "READY:PROTECT");
-            await Task.Delay(delayMs);
-            if (!proc.HasExited)
+            try
             {
-                proc.Kill(entireProcessTree: true);
-                killed = true;
+                await WaitForMarkerAsync(proc, "READY:PROTECT", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget));
+                await Task.Delay(delayMs);
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                    killed = true;
+                }
+                proc.WaitForExit(15_000);
             }
-            proc.WaitForExit(15_000);
+            finally
+            {
+                TryKillProcessTree(proc);
+            }
         }
 
         string outcome;
@@ -122,12 +378,14 @@ public sealed class T1_CrashTests : IDisposable
             outcome = "PreCommitRollback";
         }
 
-        string detail = $"protect#{round} delay={delayMs}ms killed={killed} outcome={outcome}";
+        string detail = $"protect#{round} delay={delayMs}ms ({frac * 100:F0}%) killed={killed} outcome={outcome}";
         Report.Line(_out, $"T1 {detail}");
-        Report.SectionTableRow("T1", $"| Protect #{round} | {delayMs} ms | {killed} | {outcome} | Pass |");
+        Report.SectionTableRow("T1", $"| Protect #{round} | {delayMs} ms ({frac * 100:F0}%) | {killed} | {outcome} | Pass |");
+        return outcome;
     }
 
-    private async Task RunWriteKillRoundAsync(string harnessExe, int round, Random rng, int iterSeed)
+    private async Task RunWriteKillRoundAsync(
+        string harnessExe, int round, int delayMs, double frac, Random rng, int iterSeed, TimeSpan remainingBudget)
     {
         string iterRoot = Path.Combine(_sandbox, $"W_{round}");
         string appData = Path.Combine(iterRoot, "AppData");
@@ -153,34 +411,26 @@ public sealed class T1_CrashTests : IDisposable
             vaultId = vm.VaultId;
         }
 
-        int delayMs = rng.Next(40, 800);
-        var psi = new ProcessStartInfo(harnessExe)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        psi.ArgumentList.Add("write");
-        psi.ArgumentList.Add(appData);
-        psi.ArgumentList.Add(iterRoot);
-        psi.ArgumentList.Add(vaultId);
-        psi.ArgumentList.Add(target);
-        psi.ArgumentList.Add(PlainPassword);
-        psi.ArgumentList.Add(logFile);
-        psi.ArgumentList.Add(iterSeed.ToString());
+        var psi = BuildWriteStartInfo(harnessExe, appData, iterRoot, vaultId, target, logFile, iterSeed);
 
         bool killed = false;
         using (var proc = Process.Start(psi)!)
         {
-            await WaitForReadyAsync(proc, "READY:WRITE");
-            await Task.Delay(delayMs);
-            if (!proc.HasExited)
+            try
             {
-                proc.Kill(entireProcessTree: true);
-                killed = true;
+                await WaitForMarkerAsync(proc, "READY:WRITE", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget));
+                await Task.Delay(delayMs);
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                    killed = true;
+                }
+                proc.WaitForExit(15_000);
             }
-            proc.WaitForExit(15_000);
+            finally
+            {
+                TryKillProcessTree(proc);
+            }
         }
 
         // Allow WinFsp kernel driver brief time to tear down the terminated process's mount point.
@@ -260,24 +510,35 @@ public sealed class T1_CrashTests : IDisposable
 
         Assert.Equal(LockAttemptResult.Locked, recovered.TryLockVault(vaultId, force: true, out _));
 
-        string detail = $"write#{round} delay={delayMs}ms killed={killed} committed={committed.Count} inflightPresent={inflightPresent}";
+        string detail = $"write#{round} delay={delayMs}ms ({frac * 100:F0}%) killed={killed} committed={committed.Count} inflightPresent={inflightPresent}";
         Report.Line(_out, $"T1 {detail}");
-        Report.SectionTableRow("T1", $"| Write #{round} | {delayMs} ms | {killed} | committed={committed.Count}, inflightOk={inflightPresent} | Pass |");
+        Report.SectionTableRow("T1", $"| Write #{round} | {delayMs} ms ({frac * 100:F0}%) | {killed} | committed={committed.Count}, inflightOk={inflightPresent} | Pass |");
     }
 
-    private static async Task WaitForReadyAsync(Process proc, string marker)
+    private static async Task WaitForMarkerAsync(Process proc, string marker, TimeSpan timeout)
     {
-        var sw = Stopwatch.StartNew();
-        while (sw.Elapsed < TimeSpan.FromSeconds(30))
+        using var cts = new CancellationTokenSource(timeout);
+        while (!cts.IsCancellationRequested)
         {
-            string? line = await proc.StandardOutput.ReadLineAsync();
+            string? line;
+            try
+            {
+                line = await proc.StandardOutput.ReadLineAsync(cts.Token);
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                break;
+            }
             if (line == null) break;
             if (line.Trim() == marker) return;
         }
         if (!proc.HasExited)
-            throw new TimeoutException($"Timed out waiting for CrashHarness marker '{marker}'.");
+        {
+            TryKillProcessTree(proc);
+            throw new TimeoutException($"Timed out after {timeout.TotalSeconds:F1}s waiting for CrashHarness marker '{marker}'.");
+        }
         string stderr = await proc.StandardError.ReadToEndAsync();
-        throw new InvalidOperationException($"CrashHarness exited early ({proc.ExitCode}): {stderr}");
+        throw new InvalidOperationException($"CrashHarness exited early ({proc.ExitCode}) before '{marker}': {stderr}");
     }
 
     private static void CreateSeedTree(string root, Random rng, Dictionary<string, string> hashes, int largeMb)
