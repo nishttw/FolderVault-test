@@ -48,7 +48,10 @@ public sealed class ChunkedFileStore : IDisposable
     private readonly FileStream _stream;
     private readonly object _ioLock = new();
     private long _logicalLength;
+    private bool _dirtyForFlush;
     private bool _disposed;
+
+    public bool SuppressFlushOnDispose { get; set; }
 
     public long LogicalLength
     {
@@ -78,7 +81,11 @@ public sealed class ChunkedFileStore : IDisposable
         _logicalLength = logicalLength;
     }
 
-    public static ChunkedFileStore CreateNew(string blobPath, Guid blobId, byte[] contentRootKey)
+    public static ChunkedFileStore CreateNew(
+        string blobPath,
+        Guid blobId,
+        byte[] contentRootKey,
+        bool flushToDisk = true)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(blobPath)!);
         byte[] rawFileKey = VaultCrypto.DeriveFileKey(contentRootKey, blobId);
@@ -92,8 +99,12 @@ public sealed class ChunkedFileStore : IDisposable
         try
         {
             WriteAuthenticatedHeaderInternal(stream, blobId, 0, pinnedMacKey.Bytes);
-            stream.Flush(flushToDisk: true);
-            return new ChunkedFileStore(blobPath, blobId, pinnedFileKey, pinnedMacKey, stream, 0);
+            if (flushToDisk)
+                stream.Flush(flushToDisk: true);
+            return new ChunkedFileStore(blobPath, blobId, pinnedFileKey, pinnedMacKey, stream, 0)
+            {
+                _dirtyForFlush = !flushToDisk
+            };
         }
         catch
         {
@@ -207,6 +218,22 @@ public sealed class ChunkedFileStore : IDisposable
         bool deferWalCleanup = false,
         Action<int>? onAfterChunkApplied = null)
     {
+        return WriteInternal(offset, source, deferWalCleanup, bypassWal: false, flushToDisk: true, onAfterChunkApplied);
+    }
+
+    public int WriteDeferred(long offset, ReadOnlySpan<byte> source)
+    {
+        return WriteInternal(offset, source, deferWalCleanup: false, bypassWal: true, flushToDisk: false, onAfterChunkApplied: null);
+    }
+
+    private int WriteInternal(
+        long offset,
+        ReadOnlySpan<byte> source,
+        bool deferWalCleanup,
+        bool bypassWal,
+        bool flushToDisk,
+        Action<int>? onAfterChunkApplied)
+    {
         lock (_ioLock)
         {
             ThrowIfDisposed();
@@ -276,7 +303,9 @@ public sealed class ChunkedFileStore : IDisposable
                         batchLogicalLength,
                         keepWalOnDisk: isFinalBatch && deferWalCleanup,
                         onAfterChunkApplied: onAfterChunkApplied,
-                        chunkEventOffset: appliedBase);
+                        chunkEventOffset: appliedBase,
+                        bypassWal: bypassWal,
+                        flushToDisk: flushToDisk);
 
                     _logicalLength = batchLogicalLength;
                     appliedBase += prepared.Count;
@@ -326,6 +355,25 @@ public sealed class ChunkedFileStore : IDisposable
         {
             ThrowIfDisposed();
             _stream.Flush(flushToDisk: true);
+            _dirtyForFlush = false;
+        }
+    }
+
+    public byte[]? SnapshotRawBytesIfAtMost(int maxBytes)
+    {
+        lock (_ioLock)
+        {
+            ThrowIfDisposed();
+            _stream.Flush(flushToDisk: false);
+            long len = _stream.Length;
+            if (len > maxBytes)
+                return null;
+            byte[] buf = new byte[(int)len];
+            _stream.Seek(0, SeekOrigin.Begin);
+            int read = ReadExact(_stream, buf);
+            if (read != buf.Length)
+                throw new EndOfStreamException($"Expected {buf.Length} bytes in '{_blobPath}', read {read}.");
+            return buf;
         }
     }
 
@@ -453,40 +501,45 @@ public sealed class ChunkedFileStore : IDisposable
         long newLogicalLength,
         bool keepWalOnDisk,
         Action<int>? onAfterChunkApplied,
-        int chunkEventOffset = 0)
+        int chunkEventOffset = 0,
+        bool bypassWal = false,
+        bool flushToDisk = true)
     {
         if (entries.Count > MaxChunksPerTransaction)
             throw new ArgumentOutOfRangeException(nameof(entries), $"WAL transaction exceeds {MaxChunksPerTransaction} chunks.");
 
-        Span<byte> walHeader = stackalloc byte[32];
-        TxWalMagic.CopyTo(walHeader[..4]);
-        _blobId.TryWriteBytes(walHeader.Slice(4, 16));
-        BinaryPrimitives.WriteInt64LittleEndian(walHeader.Slice(20, 8), newLogicalLength);
-        BinaryPrimitives.WriteInt32LittleEndian(walHeader.Slice(28, 4), entries.Count);
-
-        Span<byte> entryHeader = stackalloc byte[12];
-        byte[] walMac;
-
-        // Step 1: Durably commit the FVTX transaction journal BEFORE touching .fvb
-        using (var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, _headerMacKey.Bytes))
-        using (var walStream = new FileStream(_walPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+        if (!bypassWal)
         {
-            hmac.AppendData(walHeader);
-            walStream.Write(walHeader);
+            Span<byte> walHeader = stackalloc byte[32];
+            TxWalMagic.CopyTo(walHeader[..4]);
+            _blobId.TryWriteBytes(walHeader.Slice(4, 16));
+            BinaryPrimitives.WriteInt64LittleEndian(walHeader.Slice(20, 8), newLogicalLength);
+            BinaryPrimitives.WriteInt32LittleEndian(walHeader.Slice(28, 4), entries.Count);
 
-            foreach (var e in entries)
+            Span<byte> entryHeader = stackalloc byte[12];
+            byte[] walMac;
+
+            // Step 1: Durably commit the FVTX transaction journal BEFORE touching .fvb
+            using (var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, _headerMacKey.Bytes))
+            using (var walStream = new FileStream(_walPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
             {
-                BinaryPrimitives.WriteInt64LittleEndian(entryHeader[..8], e.ChunkIndex);
-                BinaryPrimitives.WriteInt32LittleEndian(entryHeader.Slice(8, 4), e.EncryptedRecord.Length);
-                hmac.AppendData(entryHeader);
-                hmac.AppendData(e.EncryptedRecord);
-                walStream.Write(entryHeader);
-                walStream.Write(e.EncryptedRecord);
-            }
+                hmac.AppendData(walHeader);
+                walStream.Write(walHeader);
 
-            walMac = hmac.GetHashAndReset();
-            walStream.Write(walMac);
-            walStream.Flush(flushToDisk: true);
+                foreach (var e in entries)
+                {
+                    BinaryPrimitives.WriteInt64LittleEndian(entryHeader[..8], e.ChunkIndex);
+                    BinaryPrimitives.WriteInt32LittleEndian(entryHeader.Slice(8, 4), e.EncryptedRecord.Length);
+                    hmac.AppendData(entryHeader);
+                    hmac.AppendData(e.EncryptedRecord);
+                    walStream.Write(entryHeader);
+                    walStream.Write(e.EncryptedRecord);
+                }
+
+                walMac = hmac.GetHashAndReset();
+                walStream.Write(walMac);
+                walStream.Flush(flushToDisk: true);
+            }
         }
 
         // Step 2: Apply all chunks to .fvb, then write the authenticated header and flush once
@@ -505,10 +558,19 @@ public sealed class ChunkedFileStore : IDisposable
         long expectedPhys = CalculatePhysicalSize(newLogicalLength);
         if (_stream.Length > expectedPhys)
             _stream.SetLength(expectedPhys);
-        _stream.Flush(flushToDisk: true);
+
+        if (flushToDisk)
+        {
+            _stream.Flush(flushToDisk: true);
+            _dirtyForFlush = false;
+        }
+        else
+        {
+            _dirtyForFlush = true;
+        }
 
         // Step 4: Delete .wal only if caller did not defer cleanup until manifest.enc commit
-        if (!keepWalOnDisk)
+        if (!bypassWal && !keepWalOnDisk)
             try { File.Delete(_walPath); } catch { }
     }
 
@@ -683,10 +745,17 @@ public sealed class ChunkedFileStore : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            _stream.Flush(flushToDisk: true);
-            _stream.Dispose();
-            _fileKey.Dispose();
-            _headerMacKey.Dispose();
+            try
+            {
+                if (!SuppressFlushOnDispose && _dirtyForFlush)
+                    _stream.Flush(flushToDisk: true);
+            }
+            finally
+            {
+                _stream.Dispose();
+                _fileKey.Dispose();
+                _headerMacKey.Dispose();
+            }
         }
     }
 }

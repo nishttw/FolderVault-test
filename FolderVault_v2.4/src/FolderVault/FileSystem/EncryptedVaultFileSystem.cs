@@ -43,11 +43,26 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
     private readonly Action<string>? _log;
     private readonly object _fsLock = new();
 
+    private const int GroupCommitIntervalMs = 350;
+    private const int GroupCommitBatchMaxFiles = 512;
+    private const int GroupCommitBatchMaxBytes = 4 * 1024 * 1024;
+    private const int GroupWalMaxBlobBytes = 256 * 1024;
+    private const int MaxGcwalFilesBeforeCheckpoint = 64;
+    private const int MaxGcwalBytesBeforeCheckpoint = 32 * 1024 * 1024;
+
     private readonly VaultManifest _manifest;
     private readonly Dictionary<Guid, OpenBlobHandle> _openBlobs = new();
     private readonly HashSet<OpenFileContext> _activeContexts = new();
     private readonly HashSet<Guid> _pendingWalCleanupBlobs = new();
-    private readonly System.Threading.Timer _manifestDebounceTimer;
+    private readonly HashSet<Guid> _pendingNewUnclosedBlobs = new();
+    private readonly Dictionary<Guid, byte[]> _pendingGcwalBlobs = new();
+    private readonly HashSet<Guid> _gcwalResidentBlobs = new();
+    private readonly System.Threading.Timer _groupCommitTimer;
+    private long _pendingGcwalBytes;
+    private long _gcwalTotalBytes;
+    private int _nextGcwalSeq = 1;
+    private int _gcwalFileCount;
+    private bool _timerArmed;
     private bool _manifestDirty;
     private bool _disposed;
 
@@ -93,8 +108,8 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         _blobsDir = Path.Combine(vaultStoreDir, "blobs");
         _manifestPath = Path.Combine(vaultStoreDir, "manifest.enc");
         _log = log;
-        _manifestDebounceTimer = new System.Threading.Timer(
-            OnManifestDebounceTick,
+        _groupCommitTimer = new System.Threading.Timer(
+            OnGroupCommitTick,
             null,
             Timeout.InfiniteTimeSpan,
             Timeout.InfiniteTimeSpan);
@@ -131,29 +146,138 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         try { _log?.Invoke(message); } catch { }
     }
 
-    private void MarkManifestDirty()
+    private void ArmGroupCommitTimerLocked()
     {
-        _manifestDirty = true;
-        if (_disposed) return;
-        try { _manifestDebounceTimer.Change(TimeSpan.FromSeconds(2), Timeout.InfiniteTimeSpan); }
-        catch (ObjectDisposedException) { }
+        if (_disposed || _timerArmed) return;
+        _timerArmed = true;
+        try { _groupCommitTimer.Change(TimeSpan.FromMilliseconds(GroupCommitIntervalMs), Timeout.InfiniteTimeSpan); }
+        catch (ObjectDisposedException) { _timerArmed = false; }
     }
 
-    private void OnManifestDebounceTick(object? state)
+    private void OnGroupCommitTick(object? state)
     {
         lock (_fsLock)
         {
-            if (_disposed || !_manifestDirty) return;
-            try { SaveManifestInternal(); } catch { }
+            _timerArmed = false;
+            if (_disposed) return;
+            if (_manifestDirty || _pendingGcwalBlobs.Count > 0)
+            {
+                try { FlushGroupCommitLocked(); } catch { }
+            }
         }
     }
 
+    private void SetPendingGcwalBlobLocked(Guid blobId, byte[] rawFvb)
+    {
+        if (_pendingGcwalBlobs.TryGetValue(blobId, out var prev))
+        {
+            _pendingGcwalBytes -= prev.Length;
+            CryptographicOperations.ZeroMemory(prev);
+        }
+        _pendingGcwalBlobs[blobId] = rawFvb;
+        _pendingGcwalBytes += rawFvb.Length;
+    }
+
+    private void RemovePendingGcwalBlobLocked(Guid blobId)
+    {
+        if (_pendingGcwalBlobs.Remove(blobId, out var prev))
+        {
+            _pendingGcwalBytes -= prev.Length;
+            CryptographicOperations.ZeroMemory(prev);
+        }
+    }
+
+    private void FlushGroupCommitLocked()
+    {
+        try { _groupCommitTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); }
+        catch (ObjectDisposedException) { }
+        _timerArmed = false;
+
+        if (_pendingGcwalBlobs.Count > 0)
+        {
+            VaultGroupJournal.WriteBatch(_vaultStoreDir, _nextGcwalSeq++, _pendingGcwalBlobs, _manifestKey.Bytes, _vaultId);
+            _gcwalFileCount++;
+            _gcwalTotalBytes += _pendingGcwalBytes;
+            foreach (var kv in _pendingGcwalBlobs)
+            {
+                _gcwalResidentBlobs.Add(kv.Key);
+                CryptographicOperations.ZeroMemory(kv.Value);
+            }
+            _pendingGcwalBlobs.Clear();
+            _pendingGcwalBytes = 0;
+            _manifestDirty = true;
+        }
+
+        if (_manifestDirty)
+            SaveManifestInternal();
+
+        if (_gcwalFileCount >= MaxGcwalFilesBeforeCheckpoint || _gcwalTotalBytes >= MaxGcwalBytesBeforeCheckpoint)
+            CheckpointGcwalToDiskLocked();
+    }
+
+    private void FlushBlobPathsParallel(List<string> blobPaths)
+    {
+        if (blobPaths.Count == 0)
+            return;
+
+        Parallel.ForEach(
+            blobPaths,
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Math.Max(2, Environment.ProcessorCount)) },
+            blobPath =>
+            {
+                using var fs = new FileStream(blobPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, 4096);
+                fs.Flush(flushToDisk: true);
+            });
+    }
+
+    private void CheckpointGcwalToDiskLocked()
+    {
+        if (_gcwalResidentBlobs.Count == 0 && _gcwalFileCount == 0)
+            return;
+
+        var activeBlobIds = new HashSet<Guid>();
+        foreach (var e in _manifest.Entries.Values)
+        {
+            if (!e.IsDirectory && e.BlobId != Guid.Empty)
+                activeBlobIds.Add(e.BlobId);
+        }
+
+        var toReopenAndFlush = new List<string>();
+        foreach (Guid blobId in _gcwalResidentBlobs)
+        {
+            if (!activeBlobIds.Contains(blobId))
+                continue;
+
+            if (_openBlobs.TryGetValue(blobId, out var openHandle))
+            {
+                openHandle.Store.Flush();
+                openHandle.Store.SuppressFlushOnDispose = false;
+            }
+            else
+            {
+                string blobPath = GetBlobPath(blobId);
+                if (File.Exists(blobPath))
+                    toReopenAndFlush.Add(blobPath);
+            }
+        }
+
+        FlushBlobPathsParallel(toReopenAndFlush);
+
+        _gcwalResidentBlobs.Clear();
+        _gcwalFileCount = 0;
+        _gcwalTotalBytes = 0;
+        VaultGroupJournal.DeleteAllBatchFiles(_vaultStoreDir);
+    }
+
     /// <summary>
-    /// v2.2 Fix #2 + v2.5 P2 reconciliation: Replays pending .wal files onto .fvb with keepWalOnRecovery=true
-    /// and reconciles any entry whose manifest size lags behind the blob's HMAC-authenticated FVB2 header.
+    /// v2.2 Fix #2 + v2.5 P2 + v2.6 2A-2 reconciliation: Replays any pending group write-ahead
+    /// batches first, then replays per-blob .wal files onto .fvb with keepWalOnRecovery=true and
+    /// reconciles any entry whose manifest size lags behind the blob's authenticated FVB2 header.
     /// </summary>
     private void RecoverPendingJournalsInternal()
     {
+        VaultGroupJournal.ReplayPendingIfAny(_vaultStoreDir, _manifest, _manifestKey.Bytes, _vaultId, LogInfo);
+
         bool manifestUpdated = false;
         var walFilesToCleanAfterManifestCommit = new List<string>();
 
@@ -204,10 +328,47 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
     {
         lock (_fsLock)
         {
+            try { _groupCommitTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); }
+            catch (ObjectDisposedException) { }
+            _timerArmed = false;
+
             foreach (var handle in _openBlobs.Values)
             {
-                try { handle.Store.Flush(); } catch { }
+                try
+                {
+                    handle.Store.Flush();
+                    handle.Store.SuppressFlushOnDispose = false;
+                }
+                catch { }
             }
+
+            if (_pendingNewUnclosedBlobs.Count > 0)
+            {
+                _pendingNewUnclosedBlobs.Clear();
+                _manifestDirty = true;
+            }
+
+            if (_pendingGcwalBlobs.Count > 0)
+            {
+                var pendingPaths = new List<string>();
+                foreach (var kv in _pendingGcwalBlobs)
+                {
+                    if (!_openBlobs.ContainsKey(kv.Key))
+                    {
+                        string path = GetBlobPath(kv.Key);
+                        if (File.Exists(path))
+                            pendingPaths.Add(path);
+                    }
+                    CryptographicOperations.ZeroMemory(kv.Value);
+                }
+                FlushBlobPathsParallel(pendingPaths);
+                _pendingGcwalBlobs.Clear();
+                _pendingGcwalBytes = 0;
+                _manifestDirty = true;
+            }
+
+            CheckpointGcwalToDiskLocked();
+
             if (_manifestDirty)
                 SaveManifestInternal();
         }
@@ -311,14 +472,15 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         string path = GetBlobPath(blobId);
         bool created = createNew || !File.Exists(path);
         ChunkedFileStore store = created
-            ? ChunkedFileStore.CreateNew(path, blobId, _contentRootKey.Bytes)
+            ? ChunkedFileStore.CreateNew(path, blobId, _contentRootKey.Bytes, flushToDisk: !createNew)
             : ChunkedFileStore.OpenExisting(path, blobId, _contentRootKey.Bytes, expectedManifestLength: null);
 
         if (!created && entry != null && store.LogicalLength != entry.PlaintextSize)
         {
             LogInfo($"Open reconciliation: '{entry.VirtualPath}' index size ({entry.PlaintextSize}) differed from authenticated FVB2 header ({store.LogicalLength}); updating index.");
             entry.PlaintextSize = store.LogicalLength;
-            MarkManifestDirty();
+            _manifestDirty = true;
+            ArmGroupCommitTimerLocked();
         }
 
         _openBlobs[blobId] = new OpenBlobHandle { Store = store, RefCount = 1 };
@@ -341,6 +503,8 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         if (handle.RefCount <= 0)
         {
             bool shouldDelete = handle.DeleteOnFinalRelease;
+            if (shouldDelete)
+                handle.Store.SuppressFlushOnDispose = true;
             handle.Store.Dispose();
             _openBlobs.Remove(blobId);
             if (shouldDelete)
@@ -351,6 +515,9 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
     private void DeleteBlobFilesInternal(Guid blobId)
     {
         _pendingWalCleanupBlobs.Remove(blobId);
+        _pendingNewUnclosedBlobs.Remove(blobId);
+        RemovePendingGcwalBlobLocked(blobId);
+        _gcwalResidentBlobs.Remove(blobId);
         string blobPath = GetBlobPath(blobId);
         try { if (File.Exists(blobPath)) File.Delete(blobPath); } catch { }
         try { if (File.Exists(blobPath + ".wal")) File.Delete(blobPath + ".wal"); } catch { }
@@ -375,12 +542,31 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         info.EaSize = 0;
     }
 
+    private VaultManifest BuildCommittedManifestSnapshot()
+    {
+        var snapshot = new VaultManifest
+        {
+            NextFileIndex = _manifest.NextFileIndex
+        };
+        foreach (var kv in _manifest.Entries)
+        {
+            if (!kv.Value.IsDirectory && _pendingNewUnclosedBlobs.Contains(kv.Value.BlobId))
+                continue;
+            snapshot.Entries[kv.Key] = kv.Value;
+        }
+        return snapshot;
+    }
+
     private void SaveManifestInternal()
     {
-        try { _manifestDebounceTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); }
+        try { _groupCommitTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); }
         catch (ObjectDisposedException) { }
+        _timerArmed = false;
 
-        VaultCrypto.SaveEncryptedManifest(_manifestPath, _manifest, _manifestKey.Bytes, _vaultId);
+        VaultManifest manifestToSave = _pendingNewUnclosedBlobs.Count == 0
+            ? _manifest
+            : BuildCommittedManifestSnapshot();
+        VaultCrypto.SaveEncryptedManifest(_manifestPath, manifestToSave, _manifestKey.Bytes, _vaultId);
         _manifestDirty = false;
 
         if (_pendingWalCleanupBlobs.Count > 0)
@@ -512,11 +698,18 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             };
 
             if (!isDir)
+            {
                 AcquireBlob(entry.BlobId, createNew: true, entry: entry);
+                _pendingNewUnclosedBlobs.Add(entry.BlobId);
+            }
+            else
+            {
+                _manifestDirty = true;
+                ArmGroupCommitTimerLocked();
+            }
 
             _manifest.Entries[norm] = entry;
             parentEntry.LastWriteTimeUtcFileTime = now;
-            MarkManifestDirty();
 
             var ctx = new OpenFileContext
             {
@@ -600,9 +793,17 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             if (entry.IsDirectory)
                 return STATUS_FILE_IS_A_DIRECTORY;
 
+            if (_gcwalResidentBlobs.Contains(entry.BlobId))
+                CheckpointGcwalToDiskLocked();
+            _pendingNewUnclosedBlobs.Remove(entry.BlobId);
+            RemovePendingGcwalBlobLocked(entry.BlobId);
+
             OpenBlobHandle? handle = null;
             if (_openBlobs.TryGetValue(entry.BlobId, out handle))
+            {
+                handle.Store.SuppressFlushOnDispose = false;
                 handle.Store.SetLength(0, deferWalCleanup: true);
+            }
 
             long now = DateTime.UtcNow.ToFileTimeUtc();
             entry.PlaintextSize = 0;
@@ -612,7 +813,8 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             entry.LastWriteTimeUtcFileTime = now;
             entry.ChangeTimeUtcFileTime = now;
             ctx.Modified = true;
-            SaveManifestInternal();
+            _manifestDirty = true;
+            FlushGroupCommitLocked();
             handle?.Store.CompletePendingWalCleanup();
 
             FillFileInfo(entry, out FileInfo);
@@ -695,12 +897,27 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
                 return STATUS_SUCCESS;
             }
 
+            bool isUnclosedNew = _pendingNewUnclosedBlobs.Contains(entry.BlobId);
+            long projectedLen = Math.Max(handle.Store.LogicalLength, writeOffset + writeLen);
+            bool inSmallGcwalScope = _pendingGcwalBlobs.ContainsKey(entry.BlobId) || _gcwalResidentBlobs.Contains(entry.BlobId);
+
+            if (!isUnclosedNew && inSmallGcwalScope && projectedLen > GroupWalMaxBlobBytes)
+            {
+                if (_gcwalResidentBlobs.Contains(entry.BlobId))
+                    CheckpointGcwalToDiskLocked();
+                RemovePendingGcwalBlobLocked(entry.BlobId);
+                inSmallGcwalScope = false;
+            }
+
+            bool useDeferredWrite = isUnclosedNew || (inSmallGcwalScope && projectedLen <= GroupWalMaxBlobBytes);
             bool willExtend = (writeOffset + writeLen) > handle.Store.LogicalLength;
             byte[] temp = new byte[writeLen];
             try
             {
                 Marshal.Copy(Buffer, temp, 0, (int)writeLen);
-                int written = handle.Store.Write(writeOffset, temp, deferWalCleanup: willExtend);
+                int written = useDeferredWrite
+                    ? handle.Store.WriteDeferred(writeOffset, temp)
+                    : handle.Store.Write(writeOffset, temp, deferWalCleanup: willExtend);
                 BytesTransferred = (uint)written;
             }
             finally
@@ -708,7 +925,7 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
                 CryptographicOperations.ZeroMemory(temp);
             }
 
-            if (willExtend)
+            if (!useDeferredWrite && willExtend)
                 _pendingWalCleanupBlobs.Add(entry.BlobId);
 
             long now = DateTime.UtcNow.ToFileTimeUtc();
@@ -716,7 +933,11 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             entry.LastWriteTimeUtcFileTime = now;
             entry.ChangeTimeUtcFileTime = now;
             ctx.Modified = true;
-            MarkManifestDirty();
+            if (!isUnclosedNew)
+            {
+                _manifestDirty = true;
+                ArmGroupCommitTimerLocked();
+            }
 
             FillFileInfo(entry, out FileInfo);
             return STATUS_SUCCESS;
@@ -731,14 +952,25 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             FileInfo = default;
             if (FileDesc is OpenFileContext ctx)
             {
-                if (!ctx.IsDirectory && _openBlobs.TryGetValue(ctx.BlobId, out var handle))
-                    handle.Store.Flush();
+                if (!ctx.IsDirectory && ctx.BlobId != Guid.Empty)
+                {
+                    if (_gcwalResidentBlobs.Contains(ctx.BlobId))
+                        CheckpointGcwalToDiskLocked();
+                    _pendingNewUnclosedBlobs.Remove(ctx.BlobId);
+                    RemovePendingGcwalBlobLocked(ctx.BlobId);
+                    if (_openBlobs.TryGetValue(ctx.BlobId, out var handle))
+                    {
+                        handle.Store.SuppressFlushOnDispose = false;
+                        handle.Store.Flush();
+                    }
+                    _manifestDirty = true;
+                }
                 if (_manifest.Entries.TryGetValue(ctx.VirtualPath, out var entry))
                     FillFileInfo(entry, out FileInfo);
             }
 
-            if (_manifestDirty)
-                SaveManifestInternal();
+            if (_manifestDirty || _pendingGcwalBlobs.Count > 0)
+                FlushGroupCommitLocked();
 
             return STATUS_SUCCESS;
         }
@@ -788,7 +1020,8 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             if (LastWriteTime != 0) entry.LastWriteTimeUtcFileTime = (long)LastWriteTime;
             if (ChangeTime != 0) entry.ChangeTimeUtcFileTime = (long)ChangeTime;
 
-            MarkManifestDirty();
+            _manifestDirty = true;
+            ArmGroupCommitTimerLocked();
             FillFileInfo(entry, out FileInfo);
             return STATUS_SUCCESS;
         }
@@ -813,11 +1046,17 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
 
             if (!SetAllocationSize || (long)NewSize < handle.Store.LogicalLength)
             {
+                if (_gcwalResidentBlobs.Contains(entry.BlobId))
+                    CheckpointGcwalToDiskLocked();
+                _pendingNewUnclosedBlobs.Remove(entry.BlobId);
+                RemovePendingGcwalBlobLocked(entry.BlobId);
+                handle.Store.SuppressFlushOnDispose = false;
                 handle.Store.SetLength((long)NewSize, deferWalCleanup: true);
                 entry.PlaintextSize = handle.Store.LogicalLength;
                 entry.LastWriteTimeUtcFileTime = DateTime.UtcNow.ToFileTimeUtc();
                 ctx.Modified = true;
-                SaveManifestInternal();
+                _manifestDirty = true;
+                FlushGroupCommitLocked();
                 handle.Store.CompletePendingWalCleanup();
             }
 
@@ -895,6 +1134,8 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
                 _manifest.Entries.Remove(newNorm);
                 if (existingTarget.BlobId != Guid.Empty)
                 {
+                    _pendingNewUnclosedBlobs.Remove(existingTarget.BlobId);
+                    RemovePendingGcwalBlobLocked(existingTarget.BlobId);
                     if (_openBlobs.TryGetValue(existingTarget.BlobId, out var openTarget))
                         openTarget.DeleteOnFinalRelease = true;
                     else
@@ -941,7 +1182,8 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
                 }
             }
 
-            SaveManifestInternal();
+            _manifestDirty = true;
+            FlushGroupCommitLocked();
             return STATUS_SUCCESS;
         }
     }
@@ -975,19 +1217,24 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
                         {
                             Guid idToRelease = ctx.BlobId;
                             _pendingWalCleanupBlobs.Remove(idToRelease);
+                            _pendingNewUnclosedBlobs.Remove(idToRelease);
+                            RemovePendingGcwalBlobLocked(idToRelease);
                             try { ReleaseBlob(idToRelease, markForDelete: true); }
                             finally { ctx.BlobId = Guid.Empty; }
                         }
-                        SaveManifestInternal();
+                        _manifestDirty = true;
+                        FlushGroupCommitLocked();
                     }
                 }
                 return;
             }
 
+            bool wasUnclosedNew = !ctx.IsDirectory && ctx.BlobId != Guid.Empty && _pendingNewUnclosedBlobs.Remove(ctx.BlobId);
+            bool changed = ctx.Modified || wasUnclosedNew;
+
             if (_manifest.Entries.TryGetValue(ctx.VirtualPath, out var modEntry))
             {
                 long now = DateTime.UtcNow.ToFileTimeUtc();
-                bool changed = ctx.Modified;
                 if ((Flags & FSP_CLEANUP_SET_ARCHIVE_BIT) != 0 && !modEntry.IsDirectory)
                 {
                     modEntry.FileAttributes |= FILE_ATTRIBUTE_ARCHIVE;
@@ -1008,12 +1255,51 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
                     modEntry.ChangeTimeUtcFileTime = now;
                     changed = true;
                 }
-                if (changed)
-                    _manifestDirty = true;
             }
 
-            if (_manifestDirty)
-                SaveManifestInternal();
+            if (!ctx.IsDirectory && ctx.BlobId != Guid.Empty && changed)
+            {
+                _openBlobs.TryGetValue(ctx.BlobId, out var handle);
+                bool canStageInGcwal = handle != null &&
+                    (wasUnclosedNew || _pendingGcwalBlobs.ContainsKey(ctx.BlobId) || _gcwalResidentBlobs.Contains(ctx.BlobId));
+
+                if (canStageInGcwal)
+                {
+                    byte[]? rawFvb = handle!.Store.SnapshotRawBytesIfAtMost(GroupWalMaxBlobBytes);
+                    if (rawFvb != null)
+                    {
+                        handle.Store.SuppressFlushOnDispose = true;
+                        SetPendingGcwalBlobLocked(ctx.BlobId, rawFvb);
+                        _manifestDirty = true;
+                        if (_pendingGcwalBlobs.Count >= GroupCommitBatchMaxFiles || _pendingGcwalBytes >= GroupCommitBatchMaxBytes)
+                            FlushGroupCommitLocked();
+                        else
+                            ArmGroupCommitTimerLocked();
+                        return;
+                    }
+
+                    if (_gcwalResidentBlobs.Contains(ctx.BlobId))
+                        CheckpointGcwalToDiskLocked();
+                    RemovePendingGcwalBlobLocked(ctx.BlobId);
+                    handle.Store.SuppressFlushOnDispose = false;
+                    handle.Store.Flush();
+                    _manifestDirty = true;
+                    FlushGroupCommitLocked();
+                    return;
+                }
+
+                if (handle != null)
+                    handle.Store.SuppressFlushOnDispose = false;
+                _manifestDirty = true;
+                ArmGroupCommitTimerLocked();
+                return;
+            }
+
+            if (changed)
+            {
+                _manifestDirty = true;
+                ArmGroupCommitTimerLocked();
+            }
         }
     }
 
@@ -1024,14 +1310,17 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             if (FileDesc is OpenFileContext ctx)
             {
                 _activeContexts.Remove(ctx);
+                if (!ctx.CleanedUp && !ctx.IsDirectory && ctx.BlobId != Guid.Empty && _pendingNewUnclosedBlobs.Remove(ctx.BlobId))
+                {
+                    _manifestDirty = true;
+                    ArmGroupCommitTimerLocked();
+                }
                 if (!ctx.IsDirectory && ctx.BlobId != Guid.Empty)
                 {
                     Guid id = ctx.BlobId;
                     ctx.BlobId = Guid.Empty;
                     ReleaseBlob(id, markForDelete: false);
                 }
-                if (_manifestDirty)
-                    SaveManifestInternal();
             }
         }
     }
@@ -1135,12 +1424,15 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
 
     public void Dispose()
     {
+        try { FlushAllOpenFiles(); } catch { }
+
         lock (_fsLock)
         {
             if (_disposed) return;
             _disposed = true;
-            try { _manifestDebounceTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); }
+            try { _groupCommitTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); }
             catch (ObjectDisposedException) { }
+            _timerArmed = false;
 
             foreach (var handle in _openBlobs.Values)
             {
@@ -1149,14 +1441,14 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             _openBlobs.Clear();
             _activeContexts.Clear();
 
-            if (_manifestDirty)
-            {
-                try { SaveManifestInternal(); } catch { }
-            }
+            foreach (var kv in _pendingGcwalBlobs)
+                CryptographicOperations.ZeroMemory(kv.Value);
+            _pendingGcwalBlobs.Clear();
+            _pendingGcwalBytes = 0;
 
             _manifestKey.Dispose();
             _contentRootKey.Dispose();
         }
-        _manifestDebounceTimer.Dispose();
+        _groupCommitTimer.Dispose();
     }
 }

@@ -1364,6 +1364,8 @@ public sealed class VaultManager : IDisposable
                     manifestKey,
                     vaultId);
 
+                VaultGroupJournal.ReplayPendingIfAny(vm.VaultStoreDirectory, manifest, manifestKey, vaultId);
+
                 Directory.CreateDirectory(stagingDir);
 
                 foreach (var dirEntry in manifest.Entries.Values
