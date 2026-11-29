@@ -603,6 +603,8 @@ public sealed class VaultManager : IDisposable
         // Standard recovery for registered vaults (vault.meta.bak + missing .fvault stubs)
         foreach (string vaultId in Settings.RegisteredVaultIds.ToList())
         {
+            if (activeTxnVaultIds.Contains(vaultId))
+                continue;
             if (_mountManager.IsMounted(vaultId))
                 continue;
 
