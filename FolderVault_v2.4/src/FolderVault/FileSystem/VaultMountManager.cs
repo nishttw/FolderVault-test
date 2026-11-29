@@ -133,11 +133,22 @@ public sealed class VaultMountManager : IDisposable
             var fs = new EncryptedVaultFileSystem(vaultId, displayName, vaultStoreDir, masterKey, log);
             var host = new FileSystemHost(fs);
 
-            int status = host.Mount(mountDirectoryPath, SecurityDescriptor: null, Synchronized: true, DebugLog: 0);
+            int status;
+            try
+            {
+                status = host.Mount(mountDirectoryPath, SecurityDescriptor: null, Synchronized: true, DebugLog: 0);
+            }
+            catch
+            {
+                try { host.Unmount(); } catch { }
+                try { host.Dispose(); } catch { }
+                try { fs.Dispose(); } catch { }
+                throw;
+            }
             if (status < 0)
             {
-                host.Dispose();
-                fs.Dispose();
+                try { host.Dispose(); } catch { }
+                try { fs.Dispose(); } catch { }
                 throw new IOException($"WinFsp failed to mount folder at '{mountDirectoryPath}' (NTSTATUS 0x{status:X8}). " +
                                       "Ensure WinFsp is installed from https://winfsp.dev/rel/ and FolderVault is NOT running elevated as Administrator.");
             }

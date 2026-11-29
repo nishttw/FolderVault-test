@@ -57,7 +57,7 @@ jobs:
       - name: "Original tests"
         id: orig
         continue-on-error: true
-        run: dotnet test FolderVault_v2.4/tests/FolderVault.Tests/FolderVault.Tests.csproj -c Release --logger "trx;LogFileName=original.trx" --logger "console;verbosity=normal" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\original.log"; exit $LASTEXITCODE
+        run: dotnet test FolderVault_v2.4/tests/FolderVault.Tests/FolderVault.Tests.csproj -c Release --blame-hang-timeout 10m --blame-hang-dump-type mini --logger "trx;LogFileName=original.trx" --logger "console;verbosity=normal" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\original.log"; exit $LASTEXITCODE
 
       - name: "Publish single-file exe"
         id: publish
@@ -67,12 +67,12 @@ jobs:
       - name: "Hardening tests (quick: T1, T2, T3, T5, T8, Phase 2A)"
         id: hardening
         continue-on-error: true
-        run: dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --filter "Category!=Scale&Category!=WinFspSuite" --logger "trx;LogFileName=hardening.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening.log"; exit $LASTEXITCODE
+        run: dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --filter "Category!=Scale&Category!=WinFspSuite" --blame-hang-timeout 10m --blame-hang-dump-type mini --logger "trx;LogFileName=hardening.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening.log"; exit $LASTEXITCODE
 
       - name: "Review tests P1-P8"
         id: review
         continue-on-error: true
-        run: dotnet test review/FolderVault.ReviewTests/FolderVault.ReviewTests.csproj -c Release --logger "trx;LogFileName=review.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\review.log"; exit $LASTEXITCODE
+        run: dotnet test review/FolderVault.ReviewTests/FolderVault.ReviewTests.csproj -c Release --blame-hang-timeout 10m --blame-hang-dump-type mini --logger "trx;LogFileName=review.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\review.log"; exit $LASTEXITCODE
 
       - name: Summary
         if: always()
@@ -174,7 +174,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: foldervault-quick-results
-          path: ${{ runner.temp }}\results
+          path: |
+            ${{ runner.temp }}\results
+            **/TestResults
 
       - name: Enforce pass/fail status
         run: |
@@ -261,13 +263,13 @@ jobs:
               $env:HARDENING_TABLE_DIR = ""
               $env:REVIEW_REPORT = ""
             }
-            dotnet test FolderVault_v2.4/tests/FolderVault.Tests/FolderVault.Tests.csproj -c Release --no-build --logger "trx;LogFileName=original-run$run.trx" --logger "console;verbosity=normal" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\original-run$run.log"
+            dotnet test FolderVault_v2.4/tests/FolderVault.Tests/FolderVault.Tests.csproj -c Release --no-build --blame-hang-timeout 10m --blame-hang-dump-type mini --logger "trx;LogFileName=original-run$run.trx" --logger "console;verbosity=normal" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\original-run$run.log"
             if ($LASTEXITCODE -ne 0) { $anyFailed = $true }
 
-            dotnet test review/FolderVault.ReviewTests/FolderVault.ReviewTests.csproj -c Release --no-build --logger "trx;LogFileName=review-run$run.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\review-run$run.log"
+            dotnet test review/FolderVault.ReviewTests/FolderVault.ReviewTests.csproj -c Release --no-build --blame-hang-timeout 10m --blame-hang-dump-type mini --logger "trx;LogFileName=review-run$run.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\review-run$run.log"
             if ($LASTEXITCODE -ne 0) { $anyFailed = $true }
 
-            dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --no-build --filter "Category!=Scale&Category!=WinFspSuite" --logger "trx;LogFileName=hardening-run$run.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening-run$run.log"
+            dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --no-build --filter "Category!=Scale&Category!=WinFspSuite" --blame-hang-timeout 10m --blame-hang-dump-type mini --logger "trx;LogFileName=hardening-run$run.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening-run$run.log"
             if ($LASTEXITCODE -ne 0) { $anyFailed = $true }
           }
           if ($anyFailed) { exit 1 }
@@ -275,12 +277,12 @@ jobs:
       - name: "T4 Scale tests (50,000 files + 10 GB mixed folder)"
         id: scale
         continue-on-error: true
-        run: dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --no-build --filter "Category=Scale" --logger "trx;LogFileName=hardening-scale.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening-scale.log"; exit $LASTEXITCODE
+        run: dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --no-build --filter "Category=Scale" --blame-hang-timeout 10m --blame-hang-dump-type mini --logger "trx;LogFileName=hardening-scale.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening-scale.log"; exit $LASTEXITCODE
 
       - name: "T6 WinFsp official test suite"
         id: winfsp_suite
         continue-on-error: true
-        run: dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --no-build --filter "Category=WinFspSuite" --logger "trx;LogFileName=hardening-winfsp.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening-winfsp.log"; exit $LASTEXITCODE
+        run: dotnet test review/FolderVault.HardeningTests/FolderVault.HardeningTests.csproj -c Release --no-build --filter "Category=WinFspSuite" --blame-hang-timeout 10m --blame-hang-dump-type mini --logger "trx;LogFileName=hardening-winfsp.trx" --logger "console;verbosity=detailed" --results-directory $env:RESULTS 2>&1 | Tee-Object "$env:RESULTS\hardening-winfsp.log"; exit $LASTEXITCODE
 
       - name: Summary
         if: always()
@@ -408,7 +410,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: foldervault-full-results-${{ matrix.os }}
-          path: ${{ runner.temp }}\results
+          path: |
+            ${{ runner.temp }}\results
+            **/TestResults
 
       - name: Enforce pass/fail status
         run: |

@@ -17,6 +17,7 @@ public sealed class InactivityMonitor : IDisposable
     private readonly System.Threading.Timer _timer;
     private readonly Func<int> _getTimeoutMinutes;
     private readonly Action<TimeSpan> _onIdleCheck;
+    private volatile bool _disposed;
 
     public InactivityMonitor(Func<int> getTimeoutMinutes, Action<TimeSpan> onIdleCheck)
     {
@@ -38,6 +39,8 @@ public sealed class InactivityMonitor : IDisposable
 
     private void Tick(object? state)
     {
+        if (_disposed)
+            return;
         try
         {
             int timeoutMinutes = _getTimeoutMinutes();
@@ -52,5 +55,17 @@ public sealed class InactivityMonitor : IDisposable
         }
     }
 
-    public void Dispose() => _timer.Dispose();
+    public void Dispose()
+    {
+        _disposed = true;
+        try { _timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); }
+        catch (ObjectDisposedException) { }
+        using var wait = new ManualResetEvent(false);
+        try
+        {
+            if (_timer.Dispose(wait))
+                wait.WaitOne(TimeSpan.FromSeconds(1));
+        }
+        catch (ObjectDisposedException) { }
+    }
 }

@@ -12,6 +12,7 @@ public sealed class SingleInstanceIpc : IDisposable
     private readonly string _pipeName;
     private readonly CancellationTokenSource _cts = new();
     private Task? _listenTask;
+    private volatile bool _disposed;
 
     public event Action<string>? UnlockRequested;
     public event Action? ShowMainWindowRequested;
@@ -89,7 +90,10 @@ public sealed class SingleInstanceIpc : IDisposable
 
     public void Dispose()
     {
-        _cts.Cancel();
-        _cts.Dispose();
+        if (_disposed) return;
+        _disposed = true;
+        try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+        try { _listenTask?.Wait(TimeSpan.FromMilliseconds(500)); } catch { }
+        try { _cts.Dispose(); } catch { }
     }
 }

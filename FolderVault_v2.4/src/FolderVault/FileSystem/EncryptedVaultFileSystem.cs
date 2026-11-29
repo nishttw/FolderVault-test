@@ -1827,6 +1827,14 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             _manifestKey.Dispose();
             _contentRootKey.Dispose();
         }
-        _groupCommitTimer.Dispose();
+        using (var timerWait = new ManualResetEvent(false))
+        {
+            try
+            {
+                if (_groupCommitTimer.Dispose(timerWait))
+                    timerWait.WaitOne(TimeSpan.FromSeconds(2));
+            }
+            catch (ObjectDisposedException) { }
+        }
     }
 }

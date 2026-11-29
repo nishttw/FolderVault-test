@@ -14,6 +14,7 @@ public sealed class T1_CrashTests : IDisposable
     private const string PlainPassword = "Hardening#Test2026";
     private readonly ITestOutputHelper _out;
     private readonly string _sandbox;
+    private readonly List<Process> _spawnedProcesses = new();
 
     public T1_CrashTests(ITestOutputHelper output)
     {
@@ -125,6 +126,22 @@ public sealed class T1_CrashTests : IDisposable
         return min + rng.NextDouble() * (max - min);
     }
 
+    private Process StartTrackedHarness(ProcessStartInfo psi, out StringBuilder stderrCapture)
+    {
+        var err = new StringBuilder();
+        var proc = Process.Start(psi)!;
+        proc.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data == null) return;
+            lock (err) err.AppendLine(e.Data);
+        };
+        proc.BeginErrorReadLine();
+        lock (_spawnedProcesses)
+            _spawnedProcesses.Add(proc);
+        stderrCapture = err;
+        return proc;
+    }
+
     private static void TryKillProcessTree(Process proc)
     {
         try
@@ -133,6 +150,8 @@ public sealed class T1_CrashTests : IDisposable
                 proc.Kill(entireProcessTree: true);
         }
         catch { }
+
+        try { proc.WaitForExit(10_000); } catch { }
     }
 
     private async Task WarmUpProtectHarnessAsync(string harnessExe, TimeSpan remainingBudget)
@@ -148,11 +167,11 @@ public sealed class T1_CrashTests : IDisposable
         try
         {
             var psi = BuildProtectStartInfo(harnessExe, appData, warmRoot, target, marker);
-            using var proc = Process.Start(psi)!;
+            using var proc = StartTrackedHarness(psi, out var stderr);
             try
             {
-                await WaitForMarkerAsync(proc, "READY:PROTECT", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget));
-                await WaitForMarkerAsync(proc, "DONE:PROTECT", ClampTimeout(TimeSpan.FromSeconds(60), remainingBudget));
+                await WaitForMarkerAsync(proc, "READY:PROTECT", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget), stderr);
+                await WaitForMarkerAsync(proc, "DONE:PROTECT", ClampTimeout(TimeSpan.FromSeconds(60), remainingBudget), stderr);
                 proc.WaitForExit(15_000);
             }
             finally
@@ -182,12 +201,12 @@ public sealed class T1_CrashTests : IDisposable
         try
         {
             var psi = BuildProtectStartInfo(harnessExe, appData, calibRoot, target, marker);
-            using var proc = Process.Start(psi)!;
+            using var proc = StartTrackedHarness(psi, out var stderr);
             try
             {
-                await WaitForMarkerAsync(proc, "READY:PROTECT", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget));
+                await WaitForMarkerAsync(proc, "READY:PROTECT", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget), stderr);
                 var sw = Stopwatch.StartNew();
-                await WaitForMarkerAsync(proc, "DONE:PROTECT", ClampTimeout(TimeSpan.FromSeconds(90), remainingBudget));
+                await WaitForMarkerAsync(proc, "DONE:PROTECT", ClampTimeout(TimeSpan.FromSeconds(90), remainingBudget), stderr);
                 sw.Stop();
                 elapsedMs = Math.Max(100.0, sw.Elapsed.TotalMilliseconds);
                 Assert.True(proc.WaitForExit(15_000), "Protect baseline harness did not exit cleanly.");
@@ -239,12 +258,12 @@ public sealed class T1_CrashTests : IDisposable
         try
         {
             var psi = BuildWriteStartInfo(harnessExe, appData, calibRoot, vaultId, target, logFile, 20261199);
-            using var proc = Process.Start(psi)!;
+            using var proc = StartTrackedHarness(psi, out var stderr);
             try
             {
-                await WaitForMarkerAsync(proc, "READY:WRITE", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget));
+                await WaitForMarkerAsync(proc, "READY:WRITE", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget), stderr);
                 var sw = Stopwatch.StartNew();
-                await WaitForMarkerAsync(proc, "DONE:WRITE", ClampTimeout(TimeSpan.FromSeconds(180), remainingBudget));
+                await WaitForMarkerAsync(proc, "DONE:WRITE", ClampTimeout(TimeSpan.FromSeconds(180), remainingBudget), stderr);
                 sw.Stop();
                 elapsedMs = Math.Max(200.0, sw.Elapsed.TotalMilliseconds);
                 Assert.True(proc.WaitForExit(15_000), "Write baseline harness did not exit cleanly.");
@@ -327,11 +346,11 @@ public sealed class T1_CrashTests : IDisposable
         var psi = BuildProtectStartInfo(harnessExe, appData, iterRoot, target, marker);
 
         bool killed = false;
-        using (var proc = Process.Start(psi)!)
+        using (var proc = StartTrackedHarness(psi, out var stderr))
         {
             try
             {
-                await WaitForMarkerAsync(proc, "READY:PROTECT", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget));
+                await WaitForMarkerAsync(proc, "READY:PROTECT", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget), stderr);
                 await Task.Delay(delayMs);
                 if (!proc.HasExited)
                 {
@@ -425,11 +444,11 @@ public sealed class T1_CrashTests : IDisposable
         var psi = BuildWriteStartInfo(harnessExe, appData, iterRoot, vaultId, target, logFile, iterSeed);
 
         bool killed = false;
-        using (var proc = Process.Start(psi)!)
+        using (var proc = StartTrackedHarness(psi, out var stderr))
         {
             try
             {
-                await WaitForMarkerAsync(proc, "READY:WRITE", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget));
+                await WaitForMarkerAsync(proc, "READY:WRITE", ClampTimeout(TimeSpan.FromSeconds(30), remainingBudget), stderr);
                 await Task.Delay(delayMs);
                 if (!proc.HasExited)
                 {
@@ -526,7 +545,7 @@ public sealed class T1_CrashTests : IDisposable
         Report.SectionTableRow("T1", $"| Write #{round} | {delayMs} ms ({frac * 100:F0}%) | {killed} | committed={committed.Count}, inflightOk={inflightPresent} | Pass |");
     }
 
-    private static async Task WaitForMarkerAsync(Process proc, string marker, TimeSpan timeout)
+    private static async Task WaitForMarkerAsync(Process proc, string marker, TimeSpan timeout, StringBuilder stderrCapture)
     {
         using var cts = new CancellationTokenSource(timeout);
         while (!cts.IsCancellationRequested)
@@ -548,7 +567,9 @@ public sealed class T1_CrashTests : IDisposable
             TryKillProcessTree(proc);
             throw new TimeoutException($"Timed out after {timeout.TotalSeconds:F1}s waiting for CrashHarness marker '{marker}'.");
         }
-        string stderr = await proc.StandardError.ReadToEndAsync();
+        try { proc.WaitForExit(5_000); } catch { }
+        string stderr;
+        lock (stderrCapture) stderr = stderrCapture.ToString();
         throw new InvalidOperationException($"CrashHarness exited early ({proc.ExitCode}) before '{marker}': {stderr}");
     }
 
@@ -632,5 +653,17 @@ public sealed class T1_CrashTests : IDisposable
         }
     }
 
-    public void Dispose() => TestHelpers.SafeDeleteDirectory(_sandbox);
+    public void Dispose()
+    {
+        lock (_spawnedProcesses)
+        {
+            foreach (var proc in _spawnedProcesses)
+            {
+                TryKillProcessTree(proc);
+                try { proc.Dispose(); } catch { }
+            }
+            _spawnedProcesses.Clear();
+        }
+        TestHelpers.SafeDeleteDirectory(_sandbox);
+    }
 }

@@ -1312,7 +1312,10 @@ public sealed class VaultManager : IDisposable
     public void ForceLockAllVaults()
     {
         foreach (var vm in Vaults.Where(v => v.IsUnlocked).ToList())
-            TryLockVault(vm.VaultId, force: true, out _);
+        {
+            try { TryLockVault(vm.VaultId, force: true, out _); }
+            catch { }
+        }
     }
 
     public async Task<bool> ChangePasswordAsync(string vaultId, SecureString currentPassword, SecureString newPassword)
@@ -2162,8 +2165,11 @@ public sealed class VaultManager : IDisposable
 
     public void Dispose()
     {
-        _inactivityMonitor?.Dispose();
-        ForceLockAllVaults();
-        _mountManager.Dispose();
+        try { _inactivityMonitor?.Dispose(); } catch { }
+        try { ForceLockAllVaults(); } catch { }
+        finally
+        {
+            try { _mountManager.Dispose(); } catch { }
+        }
     }
 }
