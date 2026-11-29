@@ -299,10 +299,13 @@ public sealed class Phase2aTests : IDisposable
                     vm.VaultStoreDirectory, TestHelpers.DefaultPassword, false, null, out _));
         }
 
-        // Non-canonical base64 padding bit flip in SaltBase64
+        // Non-canonical base64 padding bit flip in SaltBase64 (flip unused trailing padding bit 0 -> non-zero)
         VaultMetadata parsed = VaultCrypto.ParseVaultMetadataStrict(cleanRaw);
         char lastSalt = parsed.SaltBase64[^2];
-        char badSalt = lastSalt == 'A' ? 'B' : 'A';
+        const string b64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        int lastSaltIdx = b64Alphabet.IndexOf(lastSalt);
+        Assert.True(lastSaltIdx >= 0);
+        char badSalt = b64Alphabet[lastSaltIdx ^ 1];
         string flippedSaltJson = cleanJson.Replace(parsed.SaltBase64, parsed.SaltBase64[..^2] + badSalt + "=");
         File.WriteAllBytes(metaPath, Encoding.UTF8.GetBytes(flippedSaltJson));
         Assert.Throws<CryptographicException>(() =>
@@ -311,21 +314,30 @@ public sealed class Phase2aTests : IDisposable
 
         // Flip 1 bit in OriginalFolderPath casing (upper/lower unchanged in AAD, caught by full-file MAC)
         int pathIdx = cleanJson.IndexOf("\"OriginalFolderPath\":", StringComparison.Ordinal);
-        int quoteValStart = cleanJson.IndexOf(':', pathIdx) + 3;
+        int pathLineEnd = cleanJson.IndexOf('\n', pathIdx);
+        int vaultWordPos = cleanJson.LastIndexOf("Vault", pathLineEnd, pathLineEnd - pathIdx, StringComparison.Ordinal);
+        Assert.True(vaultWordPos > pathIdx);
         byte[] caseFlipped = (byte[])cleanRaw.Clone();
-        // Flip case on last folder segment ASCII letter ('t' -> 'T' in Vault)
-        int vaultWordPos = cleanJson.LastIndexOf("Vault", StringComparison.Ordinal);
         caseFlipped[vaultWordPos] ^= 0x20;
         File.WriteAllBytes(metaPath, caseFlipped);
         Assert.Throws<CryptographicException>(() =>
             VaultManager.UnwrapAndVerifyVaultMetadata(
                 vm.VaultStoreDirectory, TestHelpers.DefaultPassword, false, null, out _));
 
-        // Flip 1 bit inside MetadataMacBase64
+        // Flip 1 bit inside MetadataMacBase64 (flip data bit 0x04 / 0x01; if non-base64 or wrong MAC, still rejected)
         byte[] macFlipped = (byte[])cleanRaw.Clone();
         int macProp = cleanJson.IndexOf("\"MetadataMacBase64\": \"", StringComparison.Ordinal);
         macFlipped[macProp + 23] ^= 0x01;
         File.WriteAllBytes(metaPath, macFlipped);
+        Assert.Throws<CryptographicException>(() =>
+            VaultManager.UnwrapAndVerifyVaultMetadata(
+                vm.VaultStoreDirectory, TestHelpers.DefaultPassword, false, null, out _));
+
+        // Flip 1 bit in LastPasswordChangeUtc / CreatedUtc on an isolated v3 primary (T5-like path) -> rejected
+        byte[] tsFlipped = (byte[])cleanRaw.Clone();
+        int createdIdx = cleanJson.IndexOf("\"CreatedUtc\": \"", StringComparison.Ordinal);
+        tsFlipped[createdIdx + 20] ^= 0x01;
+        File.WriteAllBytes(metaPath, tsFlipped);
         Assert.Throws<CryptographicException>(() =>
             VaultManager.UnwrapAndVerifyVaultMetadata(
                 vm.VaultStoreDirectory, TestHelpers.DefaultPassword, false, null, out _));
