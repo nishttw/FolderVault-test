@@ -12,24 +12,34 @@ public sealed record RejectedGroupBatch(string FileName, string Reason);
 public sealed class GroupJournalReplayResult
 {
     public int AppliedBlobCount { get; init; }
+    public int AppliedBatchCount { get; init; }
     public long HighestAppliedSeq { get; init; }
     public List<string> AppliedWalPaths { get; } = new();
     public List<RejectedGroupBatch> Rejected { get; } = new();
 }
 
 /// <summary>
-/// Authenticated batch write-ahead journal (FVGW) for small files during unlocked sessions.
-/// Every batch file is bound via AES-256-GCM AAD and internal header to (vaultId, epoch, seq),
-/// must match the sequence number parsed from its filename, and must be strictly contiguous
-/// above manifest.GroupJournalLastCheckpointedSeq to block replay/rollback attacks.
+/// Authenticated O(batch_size) group write-ahead and manifest-delta journal (FVGW).
+/// Every batch file is encrypted + authenticated with AES-256-GCM bound to (vaultId, epoch, seq)
+/// via both AAD and internal header, must match the sequence number parsed from its filename,
+/// and must form a strictly contiguous sequence above manifest.GroupJournalLastCheckpointedSeq.
+/// Carrying manifest deltas alongside small blobs eliminates O(N^2) full-manifest rewrites
+/// during small-file bursts while preserving sub-second crash durability.
 /// </summary>
 public static class VaultGroupJournal
 {
     private static readonly byte[] PayloadMagic = Encoding.ASCII.GetBytes("FVGW");
-    private const byte PayloadVersion = 2;
+    private const byte PayloadVersionV2 = 2;
+    private const byte PayloadVersionV3 = 3;
     private const int MaxBatchPlaintextBytes = 32 * 1024 * 1024;
     private const int MaxEntryBlobBytes = 2 * 1024 * 1024;
     private static readonly Regex BatchNameRegex = new(@"^batch_(\d+)\.wal$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private sealed record DecodedBatch(
+        ulong NextFileIndex,
+        List<string> Deletes,
+        List<VaultEntry> Upserts,
+        List<(Guid BlobId, byte[] Data)> Blobs);
 
     public static string GetJournalDirectory(string vaultStoreDir) => Path.Combine(vaultStoreDir, "gcwal");
     public static string GetRejectedDirectory(string vaultStoreDir) => Path.Combine(vaultStoreDir, "gcwal_rejected");
@@ -45,16 +55,21 @@ public static class VaultGroupJournal
         return manifest.GroupJournalEpoch;
     }
 
-    public static void WriteBatch(
+    public static long WriteBatch(
         string vaultStoreDir,
         string epoch,
         long sequenceNumber,
         IReadOnlyDictionary<Guid, byte[]> blobs,
         byte[] manifestKey,
-        string vaultId)
+        string vaultId,
+        IReadOnlyCollection<string>? manifestDeletes = null,
+        IReadOnlyCollection<VaultEntry>? manifestUpserts = null,
+        ulong nextFileIndex = 0)
     {
-        if (blobs.Count == 0)
-            return;
+        int deleteCount = manifestDeletes?.Count ?? 0;
+        int upsertCount = manifestUpserts?.Count ?? 0;
+        if (blobs.Count == 0 && deleteCount == 0 && upsertCount == 0)
+            return 0;
         if (string.IsNullOrWhiteSpace(epoch))
             throw new ArgumentException("Group journal epoch cannot be empty.", nameof(epoch));
         if (sequenceNumber <= 0)
@@ -67,7 +82,34 @@ public static class VaultGroupJournal
         if (epochBytes.Length > 256)
             throw new ArgumentException("Epoch too long.", nameof(epoch));
 
-        int plainLen = 4 + 1 + 2 + epochBytes.Length + 8 + 4;
+        var encodedDeletes = new List<byte[]>(deleteCount);
+        var encodedUpserts = new List<(byte[] PathBytes, VaultEntry Entry)>(upsertCount);
+
+        int plainLen = 4 + 1 + 2 + epochBytes.Length + 8 + 8 + 4 + 4 + 4;
+        if (manifestDeletes != null)
+        {
+            foreach (string delPath in manifestDeletes)
+            {
+                byte[] pb = Encoding.UTF8.GetBytes(delPath);
+                if (pb.Length > ushort.MaxValue)
+                    throw new InvalidOperationException("Deleted path exceeds max delta encoding length.");
+                encodedDeletes.Add(pb);
+                plainLen += 2 + pb.Length;
+            }
+        }
+
+        if (manifestUpserts != null)
+        {
+            foreach (var entry in manifestUpserts)
+            {
+                byte[] pb = Encoding.UTF8.GetBytes(entry.VirtualPath);
+                if (pb.Length > ushort.MaxValue)
+                    throw new InvalidOperationException("Entry path exceeds max delta encoding length.");
+                encodedUpserts.Add((pb, entry));
+                plainLen += 2 + pb.Length + 1 + 16 + 8 + 8 + 4 + 32;
+            }
+        }
+
         foreach (var kv in blobs)
         {
             if (kv.Value.Length > MaxEntryBlobBytes)
@@ -91,16 +133,55 @@ public static class VaultGroupJournal
             int pos = 0;
             PayloadMagic.CopyTo(plaintext.AsSpan(pos, 4));
             pos += 4;
-            plaintext[pos++] = PayloadVersion;
+            plaintext[pos++] = PayloadVersionV3;
             BinaryPrimitives.WriteUInt16LittleEndian(plaintext.AsSpan(pos, 2), (ushort)epochBytes.Length);
             pos += 2;
             epochBytes.CopyTo(plaintext.AsSpan(pos, epochBytes.Length));
             pos += epochBytes.Length;
             BinaryPrimitives.WriteInt64LittleEndian(plaintext.AsSpan(pos, 8), sequenceNumber);
             pos += 8;
+            BinaryPrimitives.WriteUInt64LittleEndian(plaintext.AsSpan(pos, 8), nextFileIndex);
+            pos += 8;
+
+            BinaryPrimitives.WriteInt32LittleEndian(plaintext.AsSpan(pos, 4), encodedDeletes.Count);
+            pos += 4;
+            foreach (byte[] pb in encodedDeletes)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(plaintext.AsSpan(pos, 2), (ushort)pb.Length);
+                pos += 2;
+                pb.CopyTo(plaintext.AsSpan(pos, pb.Length));
+                pos += pb.Length;
+            }
+
+            BinaryPrimitives.WriteInt32LittleEndian(plaintext.AsSpan(pos, 4), encodedUpserts.Count);
+            pos += 4;
+            foreach (var (pb, entry) in encodedUpserts)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(plaintext.AsSpan(pos, 2), (ushort)pb.Length);
+                pos += 2;
+                pb.CopyTo(plaintext.AsSpan(pos, pb.Length));
+                pos += pb.Length;
+                plaintext[pos++] = entry.IsDirectory ? (byte)1 : (byte)0;
+                entry.BlobId.TryWriteBytes(plaintext.AsSpan(pos, 16));
+                pos += 16;
+                BinaryPrimitives.WriteUInt64LittleEndian(plaintext.AsSpan(pos, 8), entry.FileIndex);
+                pos += 8;
+                BinaryPrimitives.WriteInt64LittleEndian(plaintext.AsSpan(pos, 8), entry.PlaintextSize);
+                pos += 8;
+                BinaryPrimitives.WriteUInt32LittleEndian(plaintext.AsSpan(pos, 4), entry.FileAttributes);
+                pos += 4;
+                BinaryPrimitives.WriteInt64LittleEndian(plaintext.AsSpan(pos, 8), entry.CreationTimeUtcFileTime);
+                pos += 8;
+                BinaryPrimitives.WriteInt64LittleEndian(plaintext.AsSpan(pos, 8), entry.LastAccessTimeUtcFileTime);
+                pos += 8;
+                BinaryPrimitives.WriteInt64LittleEndian(plaintext.AsSpan(pos, 8), entry.LastWriteTimeUtcFileTime);
+                pos += 8;
+                BinaryPrimitives.WriteInt64LittleEndian(plaintext.AsSpan(pos, 8), entry.ChangeTimeUtcFileTime);
+                pos += 8;
+            }
+
             BinaryPrimitives.WriteInt32LittleEndian(plaintext.AsSpan(pos, 4), blobs.Count);
             pos += 4;
-
             foreach (var kv in blobs)
             {
                 kv.Key.TryWriteBytes(plaintext.AsSpan(pos, 16));
@@ -123,6 +204,7 @@ public static class VaultGroupJournal
             }
 
             File.Move(tmpPath, finalPath, overwrite: true);
+            return VaultCrypto.NonceSizeBytes + VaultCrypto.TagSizeBytes + plainLen;
         }
         finally
         {
@@ -135,7 +217,7 @@ public static class VaultGroupJournal
     }
 
     /// <summary>
-    /// Validates and replays pending group batches onto individual .fvb blobs.
+    /// Validates and replays pending group batches (manifest deltas + small-file blobs) cleanly.
     /// Rejects (quarantines and reports, never applies) any batch that:
     /// - does not match batch_&lt;seq&gt;.wal with a unique positive integer seq,
     /// - has seq &lt;= manifest.GroupJournalLastCheckpointedSeq (stale/rollback batch),
@@ -156,7 +238,6 @@ public static class VaultGroupJournal
         if (!Directory.Exists(dir))
             return result;
 
-        // Remove unfinalized temp batches; they never completed Flush(true) and never reached manifest.enc.
         foreach (string tmp in Directory.EnumerateFiles(dir, "*.wal.tmp"))
         {
             try { File.Delete(tmp); } catch { }
@@ -190,15 +271,11 @@ public static class VaultGroupJournal
 
         candidates.Sort((a, b) => a.Seq.CompareTo(b.Seq));
 
-        var activeBlobIds = manifest.Entries.Values
-            .Where(e => !e.IsDirectory && e.BlobId != Guid.Empty)
-            .Select(e => e.BlobId)
-            .ToHashSet();
-
         long expectedSeq = manifest.GroupJournalLastCheckpointedSeq + 1;
         long highestAppliedSeq = manifest.GroupJournalLastCheckpointedSeq;
+        int appliedBatchCount = 0;
         bool sequenceBroken = false;
-        var latestBlobs = new Dictionary<Guid, byte[]>();
+        var stagedBlobs = new Dictionary<Guid, byte[]>();
         string expectedEpoch = manifest.GroupJournalEpoch;
 
         foreach (var item in candidates)
@@ -240,18 +317,27 @@ public static class VaultGroupJournal
 
             try
             {
-                List<(Guid BlobId, byte[] Data)> entries = ReadAndAuthenticateBatch(
+                DecodedBatch batch = ReadAndAuthenticateBatch(
                     item.Path, expectedEpoch, item.Seq, manifestKey, vaultId);
 
-                foreach (var (blobId, fvbData) in entries)
+                foreach (string delPath in batch.Deletes)
+                    manifest.Entries.Remove(delPath);
+
+                foreach (VaultEntry entry in batch.Upserts)
+                    manifest.Entries[entry.VirtualPath] = entry;
+
+                if (batch.NextFileIndex > manifest.NextFileIndex)
+                    manifest.NextFileIndex = batch.NextFileIndex;
+
+                foreach (var (blobId, fvbData) in batch.Blobs)
                 {
-                    if (activeBlobIds.Contains(blobId))
-                        latestBlobs[blobId] = fvbData;
-                    else
-                        CryptographicOperations.ZeroMemory(fvbData);
+                    if (stagedBlobs.TryGetValue(blobId, out byte[]? oldData))
+                        CryptographicOperations.ZeroMemory(oldData);
+                    stagedBlobs[blobId] = fvbData;
                 }
 
                 result.AppliedWalPaths.Add(item.Path);
+                appliedBatchCount++;
                 highestAppliedSeq = item.Seq;
                 expectedSeq = item.Seq + 1;
             }
@@ -267,54 +353,64 @@ public static class VaultGroupJournal
             }
         }
 
-        if (latestBlobs.Count > 0)
-        {
-            string blobsDir = Path.Combine(vaultStoreDir, "blobs");
+        // Only materialize blobs still referenced after applying all verified manifest deltas.
+        var activeBlobIds = manifest.Entries.Values
+            .Where(e => !e.IsDirectory && e.BlobId != Guid.Empty)
+            .Select(e => e.BlobId)
+            .ToHashSet();
+
+        int materializedCount = 0;
+        string blobsDir = Path.Combine(vaultStoreDir, "blobs");
+        if (stagedBlobs.Count > 0)
             Directory.CreateDirectory(blobsDir);
 
-            foreach (var kv in latestBlobs)
+        foreach (var kv in stagedBlobs)
+        {
+            if (!activeBlobIds.Contains(kv.Key))
             {
-                string finalBlobPath = Path.Combine(blobsDir, kv.Key.ToString("N") + ".fvb");
-                string tmpBlobPath = finalBlobPath + ".gctmp";
-                string stalePerBlobWal = finalBlobPath + ".wal";
-                try
-                {
-                    using (var fs = new FileStream(tmpBlobPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
-                    {
-                        fs.Write(kv.Value);
-                        fs.Flush(flushToDisk: true);
-                    }
-
-                    try { if (File.Exists(stalePerBlobWal)) File.Delete(stalePerBlobWal); } catch { }
-                    File.Move(tmpBlobPath, finalBlobPath, overwrite: true);
-                }
-                finally
-                {
-                    CryptographicOperations.ZeroMemory(kv.Value);
-                    try { if (File.Exists(tmpBlobPath)) File.Delete(tmpBlobPath); } catch { }
-                }
+                CryptographicOperations.ZeroMemory(kv.Value);
+                continue;
             }
 
-            log?.Invoke($"Replayed {latestBlobs.Count} committed file(s) from verified group journal batches (up to seq {highestAppliedSeq}).");
+            string finalBlobPath = Path.Combine(blobsDir, kv.Key.ToString("N") + ".fvb");
+            string tmpBlobPath = finalBlobPath + ".gctmp";
+            string stalePerBlobWal = finalBlobPath + ".wal";
+            try
+            {
+                using (var fs = new FileStream(tmpBlobPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                {
+                    fs.Write(kv.Value);
+                    fs.Flush(flushToDisk: true);
+                }
+
+                try { if (File.Exists(stalePerBlobWal)) File.Delete(stalePerBlobWal); } catch { }
+                File.Move(tmpBlobPath, finalBlobPath, overwrite: true);
+                materializedCount++;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(kv.Value);
+                try { if (File.Exists(tmpBlobPath)) File.Delete(tmpBlobPath); } catch { }
+            }
         }
+
+        if (appliedBatchCount > 0)
+            log?.Invoke($"Replayed {appliedBatchCount} verified group journal batch(es) ({materializedCount} file(s), up to seq {highestAppliedSeq}).");
 
         if (highestAppliedSeq > manifest.GroupJournalLastCheckpointedSeq)
             manifest.GroupJournalLastCheckpointedSeq = highestAppliedSeq;
         if (manifest.GroupJournalNextSeq <= manifest.GroupJournalLastCheckpointedSeq)
             manifest.GroupJournalNextSeq = manifest.GroupJournalLastCheckpointedSeq + 1;
 
-        return new GroupJournalReplayResult
+        var finalResult = new GroupJournalReplayResult
         {
-            AppliedBlobCount = latestBlobs.Count,
+            AppliedBlobCount = materializedCount,
+            AppliedBatchCount = appliedBatchCount,
             HighestAppliedSeq = highestAppliedSeq
-        }.WithPathsFrom(result);
-    }
-
-    private static GroupJournalReplayResult WithPathsFrom(this GroupJournalReplayResult target, GroupJournalReplayResult source)
-    {
-        target.AppliedWalPaths.AddRange(source.AppliedWalPaths);
-        target.Rejected.AddRange(source.Rejected);
-        return target;
+        };
+        finalResult.AppliedWalPaths.AddRange(result.AppliedWalPaths);
+        finalResult.Rejected.AddRange(result.Rejected);
+        return finalResult;
     }
 
     public static void DeleteAppliedBatchFiles(string vaultStoreDir, IEnumerable<string>? specificPaths = null)
@@ -331,7 +427,7 @@ public static class VaultGroupJournal
         TryDeleteEmptyDirectory(dir);
     }
 
-    private static List<(Guid BlobId, byte[] Data)> ReadAndAuthenticateBatch(
+    private static DecodedBatch ReadAndAuthenticateBatch(
         string walFile,
         string expectedEpoch,
         long expectedSeq,
@@ -354,12 +450,12 @@ public static class VaultGroupJournal
             using (var aes = new AesGcm(manifestKey, VaultCrypto.TagSizeBytes))
                 aes.Decrypt(nonce, ciphertext, tag, plaintext, aad);
 
-            if (plaintext.Length < 19 ||
-                !plaintext.AsSpan(0, 4).SequenceEqual(PayloadMagic) ||
-                plaintext[4] != PayloadVersion)
-            {
+            if (plaintext.Length < 19 || !plaintext.AsSpan(0, 4).SequenceEqual(PayloadMagic))
                 throw new InvalidDataException($"Invalid group journal header in '{Path.GetFileName(walFile)}'.");
-            }
+
+            byte version = plaintext[4];
+            if (version != PayloadVersionV2 && version != PayloadVersionV3)
+                throw new InvalidDataException($"Unsupported group journal version {version} in '{Path.GetFileName(walFile)}'.");
 
             int pos = 5;
             ushort epochLen = BinaryPrimitives.ReadUInt16LittleEndian(plaintext.AsSpan(pos, 2));
@@ -377,16 +473,96 @@ public static class VaultGroupJournal
             if (batchSeq != expectedSeq)
                 throw new CryptographicException($"Sequence mismatch in '{Path.GetFileName(walFile)}' (header {batchSeq}, filename {expectedSeq}).");
 
-            int entryCount = BinaryPrimitives.ReadInt32LittleEndian(plaintext.AsSpan(pos, 4));
-            pos += 4;
-            if (entryCount < 0)
-                throw new InvalidDataException($"Negative entry count in '{Path.GetFileName(walFile)}'.");
+            ulong nextFileIndex = 0;
+            var deletes = new List<string>();
+            var upserts = new List<VaultEntry>();
 
-            var entries = new List<(Guid, byte[])>(entryCount);
-            for (int i = 0; i < entryCount; i++)
+            if (version == PayloadVersionV3)
+            {
+                if (pos + 16 > plaintext.Length)
+                    throw new InvalidDataException($"Truncated v3 header in '{Path.GetFileName(walFile)}'.");
+                nextFileIndex = BinaryPrimitives.ReadUInt64LittleEndian(plaintext.AsSpan(pos, 8));
+                pos += 8;
+
+                int delCount = BinaryPrimitives.ReadInt32LittleEndian(plaintext.AsSpan(pos, 4));
+                pos += 4;
+                if (delCount < 0)
+                    throw new InvalidDataException($"Negative delete count in '{Path.GetFileName(walFile)}'.");
+                for (int i = 0; i < delCount; i++)
+                {
+                    if (pos + 2 > plaintext.Length)
+                        throw new InvalidDataException($"Truncated delete path in '{Path.GetFileName(walFile)}'.");
+                    ushort pLen = BinaryPrimitives.ReadUInt16LittleEndian(plaintext.AsSpan(pos, 2));
+                    pos += 2;
+                    if (pLen == 0 || pos + pLen > plaintext.Length)
+                        throw new InvalidDataException($"Invalid delete path length in '{Path.GetFileName(walFile)}'.");
+                    deletes.Add(Encoding.UTF8.GetString(plaintext.AsSpan(pos, pLen)));
+                    pos += pLen;
+                }
+
+                if (pos + 4 > plaintext.Length)
+                    throw new InvalidDataException($"Truncated upsert count in '{Path.GetFileName(walFile)}'.");
+                int upsertCount = BinaryPrimitives.ReadInt32LittleEndian(plaintext.AsSpan(pos, 4));
+                pos += 4;
+                if (upsertCount < 0)
+                    throw new InvalidDataException($"Negative upsert count in '{Path.GetFileName(walFile)}'.");
+                for (int i = 0; i < upsertCount; i++)
+                {
+                    if (pos + 2 > plaintext.Length)
+                        throw new InvalidDataException($"Truncated entry path in '{Path.GetFileName(walFile)}'.");
+                    ushort pLen = BinaryPrimitives.ReadUInt16LittleEndian(plaintext.AsSpan(pos, 2));
+                    pos += 2;
+                    if (pLen == 0 || pos + pLen + 1 + 16 + 8 + 8 + 4 + 32 > plaintext.Length)
+                        throw new InvalidDataException($"Truncated upsert entry in '{Path.GetFileName(walFile)}'.");
+
+                    string vPath = Encoding.UTF8.GetString(plaintext.AsSpan(pos, pLen));
+                    pos += pLen;
+                    bool isDir = plaintext[pos++] != 0;
+                    Guid blobId = new Guid(plaintext.AsSpan(pos, 16));
+                    pos += 16;
+                    ulong fileIdx = BinaryPrimitives.ReadUInt64LittleEndian(plaintext.AsSpan(pos, 8));
+                    pos += 8;
+                    long plainSize = BinaryPrimitives.ReadInt64LittleEndian(plaintext.AsSpan(pos, 8));
+                    pos += 8;
+                    uint fileAttrs = BinaryPrimitives.ReadUInt32LittleEndian(plaintext.AsSpan(pos, 4));
+                    pos += 4;
+                    long ct = BinaryPrimitives.ReadInt64LittleEndian(plaintext.AsSpan(pos, 8));
+                    pos += 8;
+                    long at = BinaryPrimitives.ReadInt64LittleEndian(plaintext.AsSpan(pos, 8));
+                    pos += 8;
+                    long wt = BinaryPrimitives.ReadInt64LittleEndian(plaintext.AsSpan(pos, 8));
+                    pos += 8;
+                    long cht = BinaryPrimitives.ReadInt64LittleEndian(plaintext.AsSpan(pos, 8));
+                    pos += 8;
+
+                    upserts.Add(new VaultEntry
+                    {
+                        VirtualPath = vPath,
+                        IsDirectory = isDir,
+                        BlobId = blobId,
+                        FileIndex = fileIdx,
+                        PlaintextSize = plainSize,
+                        FileAttributes = fileAttrs,
+                        CreationTimeUtcFileTime = ct,
+                        LastAccessTimeUtcFileTime = at,
+                        LastWriteTimeUtcFileTime = wt,
+                        ChangeTimeUtcFileTime = cht
+                    });
+                }
+            }
+
+            if (pos + 4 > plaintext.Length)
+                throw new InvalidDataException($"Truncated blob count in '{Path.GetFileName(walFile)}'.");
+            int blobCount = BinaryPrimitives.ReadInt32LittleEndian(plaintext.AsSpan(pos, 4));
+            pos += 4;
+            if (blobCount < 0)
+                throw new InvalidDataException($"Negative blob count in '{Path.GetFileName(walFile)}'.");
+
+            var blobs = new List<(Guid, byte[])>(blobCount);
+            for (int i = 0; i < blobCount; i++)
             {
                 if (pos + 20 > plaintext.Length)
-                    throw new InvalidDataException($"Truncated entry metadata in '{Path.GetFileName(walFile)}'.");
+                    throw new InvalidDataException($"Truncated blob metadata in '{Path.GetFileName(walFile)}'.");
 
                 Guid blobId = new Guid(plaintext.AsSpan(pos, 16));
                 pos += 16;
@@ -395,14 +571,14 @@ public static class VaultGroupJournal
                 if (fvbLen < 0 || fvbLen > MaxEntryBlobBytes || pos + fvbLen > plaintext.Length)
                     throw new InvalidDataException($"Invalid blob payload length in '{Path.GetFileName(walFile)}'.");
 
-                entries.Add((blobId, plaintext.AsSpan(pos, fvbLen).ToArray()));
+                blobs.Add((blobId, plaintext.AsSpan(pos, fvbLen).ToArray()));
                 pos += fvbLen;
             }
 
             if (pos != plaintext.Length)
                 throw new InvalidDataException($"Trailing garbage in '{Path.GetFileName(walFile)}'.");
 
-            return entries;
+            return new DecodedBatch(nextFileIndex, deletes, upserts, blobs);
         }
         finally
         {

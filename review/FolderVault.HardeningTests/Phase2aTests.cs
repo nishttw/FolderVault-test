@@ -54,23 +54,35 @@ public sealed class Phase2aTests : IDisposable
 
         const int fileCount = 5000;
         const int fileSize = 1024;
+        const int bucketSize = 1000;
         byte[] payload = new byte[fileSize];
         new Random(202602).NextBytes(payload);
         string expectedHash = Convert.ToHexString(SHA256.HashData(payload));
 
+        var bucketRates = new double[fileCount / bucketSize];
         var sw = Stopwatch.StartNew();
+        var bucketSw = Stopwatch.StartNew();
         for (int i = 0; i < fileCount; i++)
         {
             byte[] data = (byte[])payload.Clone();
             data[0] = (byte)(i & 0xFF);
             data[1] = (byte)((i >> 8) & 0xFF);
             File.WriteAllBytes(Path.Combine(_vaultFolder, $"f_{i:D4}.bin"), data);
+
+            if ((i + 1) % bucketSize == 0)
+            {
+                bucketRates[i / bucketSize] = bucketSize / Math.Max(0.001, bucketSw.Elapsed.TotalSeconds);
+                bucketSw.Restart();
+            }
         }
         sw.Stop();
 
         double filesPerSec = fileCount / Math.Max(0.001, sw.Elapsed.TotalSeconds);
-        ReviewReport.Line(_out, $"2A-2 unlocked vault 5,000 x 1 KB: {sw.Elapsed.TotalSeconds:F2} s ({filesPerSec:F0} files/s)");
+        string per1kSummary = string.Join(" -> ", bucketRates.Select(r => $"{r:F0}"));
+        ReviewReport.Line(_out, $"2A-2/2A-15 unlocked vault 5,000 x 1 KB: {sw.Elapsed.TotalSeconds:F2} s ({filesPerSec:F0} files/s; per-1k: {per1kSummary} files/s)");
         Assert.True(filesPerSec >= 200.0, $"Expected >= 200 files/s, measured {filesPerSec:F1} files/s.");
+        Assert.True(bucketRates[^1] >= bucketRates[0] * 0.5,
+            $"Small-file rate degraded too sharply as vault grew: first 1k = {bucketRates[0]:F1} files/s, last 1k = {bucketRates[^1]:F1} files/s.");
 
         // Lock commits any buffered writes and removes group-commit WAL files cleanly.
         Assert.Equal(LockAttemptResult.Locked, m.TryLockVault(vm.VaultId, force: false, out _));
@@ -123,23 +135,16 @@ public sealed class Phase2aTests : IDisposable
                 File.WriteAllBytes(Path.Combine(_vaultFolder, name), data);
             }
 
-            // Wait up to 950 ms (< 1 s crash rule) for group commit to flush batch_*.wal AND commit manifest.enc.
+            // Wait up to 950 ms (< 1 s crash rule) for group commit to flush finalized batch_*.wal (delta + blobs).
             string gcwalLiveDir = VaultGroupJournal.GetJournalDirectory(storeDir);
-            string liveManifest = Path.Combine(storeDir, "manifest.enc");
-            DateTime writeDoneUtc = DateTime.UtcNow;
             var waitSw = Stopwatch.StartNew();
             while (waitSw.ElapsedMilliseconds < 950)
             {
-                if (Directory.Exists(gcwalLiveDir))
+                if (Directory.Exists(gcwalLiveDir) &&
+                    Directory.GetFiles(gcwalLiveDir, "batch_*.wal").Length > 0 &&
+                    Directory.GetFiles(gcwalLiveDir, "*.tmp").Length == 0)
                 {
-                    string? walFile = Directory.GetFiles(gcwalLiveDir, "batch_*.wal").FirstOrDefault();
-                    if (walFile != null &&
-                        !File.Exists(liveManifest + ".tmp") &&
-                        File.GetLastWriteTimeUtc(liveManifest) >= File.GetLastWriteTimeUtc(walFile) &&
-                        File.GetLastWriteTimeUtc(liveManifest) >= writeDoneUtc.AddSeconds(-1))
-                    {
-                        break;
-                    }
+                    break;
                 }
                 await Task.Delay(25);
             }
@@ -468,6 +473,71 @@ public sealed class Phase2aTests : IDisposable
             CryptographicOperations.ZeroMemory(mk);
             CryptographicOperations.ZeroMemory(manifestKey);
             CryptographicOperations.ZeroMemory(contentKey);
+        }
+    }
+
+    [Fact]
+    public async Task Phase2a_2A15_ManifestDeltaLog_RecoversAddsDeletesAndRenamesWithoutBaseManifestCompaction()
+    {
+        Assert.True(VaultMountManager.IsWinFspInstalled(out _), "WinFsp is not installed.");
+
+        string vaultId;
+        string storeDir;
+        byte[] keepData = Encoding.UTF8.GetBytes("renamed-delta-survives");
+        string crashSnapshot = Path.Combine(_sandbox, "DeltaCrashSnapshot");
+
+        using (var m = TestHelpers.NewManager(_appData, _sandbox))
+        {
+            var vm = await m.ProtectFolderAsync(_vaultFolder, TestHelpers.DefaultPassword);
+            vaultId = vm.VaultId;
+            storeDir = vm.VaultStoreDirectory;
+            Assert.True(await m.UnlockVaultAsync(vaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+
+            string baseManifestPath = Path.Combine(storeDir, "manifest.enc");
+            DateTime baseManifestStamp = File.GetLastWriteTimeUtc(baseManifestPath);
+
+            string pDelete = Path.Combine(_vaultFolder, "to_delete.txt");
+            string pBeforeRename = Path.Combine(_vaultFolder, "before.txt");
+            string subDir = Path.Combine(_vaultFolder, "MovedDir");
+            File.WriteAllText(pDelete, "delete-me");
+            File.WriteAllBytes(pBeforeRename, keepData);
+            Directory.CreateDirectory(subDir);
+
+            // Wait <= 950 ms for delta batch #1 to commit before delete & rename
+            string gcwalLiveDir = VaultGroupJournal.GetJournalDirectory(storeDir);
+            var w1 = Stopwatch.StartNew();
+            while (w1.ElapsedMilliseconds < 950 &&
+                   (!Directory.Exists(gcwalLiveDir) || Directory.GetFiles(gcwalLiveDir, "batch_*.wal").Length == 0))
+            {
+                await Task.Delay(25);
+            }
+            Assert.True(Directory.Exists(gcwalLiveDir) && Directory.GetFiles(gcwalLiveDir, "batch_*.wal").Length >= 1);
+
+            File.Delete(pDelete);
+            string pAfterRename = Path.Combine(subDir, "after.txt");
+            File.Move(pBeforeRename, pAfterRename);
+
+            await Task.Delay(100);
+
+            // Base manifest.enc should NOT have been rewritten on every batch.
+            Assert.Equal(baseManifestStamp, File.GetLastWriteTimeUtc(baseManifestPath));
+
+            CopyDirectory(storeDir, crashSnapshot);
+            Assert.Equal(LockAttemptResult.Locked, m.TryLockVault(vaultId, force: false, out _));
+
+            TestHelpers.SafeDeleteDirectory(storeDir);
+            CopyDirectory(crashSnapshot, storeDir);
+            foreach (string fvb in Directory.GetFiles(Path.Combine(storeDir, "blobs"), "*.fvb"))
+                File.Delete(fvb);
+        }
+
+        using (var mRecovered = TestHelpers.NewManager(_appData, _sandbox))
+        {
+            Assert.True(await mRecovered.UnlockVaultAsync(vaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+            Assert.False(File.Exists(Path.Combine(_vaultFolder, "to_delete.txt")));
+            Assert.False(File.Exists(Path.Combine(_vaultFolder, "before.txt")));
+            Assert.Equal(keepData, File.ReadAllBytes(Path.Combine(_vaultFolder, "MovedDir", "after.txt")));
+            Assert.Equal(LockAttemptResult.Locked, mRecovered.TryLockVault(vaultId, force: false, out _));
         }
     }
 
