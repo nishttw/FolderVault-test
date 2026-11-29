@@ -312,6 +312,130 @@ public sealed class Phase2aTests : IDisposable
         Assert.Contains(notices, n => n.Contains("MAC", StringComparison.OrdinalIgnoreCase));
     }
 
+    [Fact]
+    public async Task Phase2a_2A11_GroupJournal_RejectsRollbackReplayAndRenamedBatchesAndPreservesMonotonicSeq()
+    {
+        Assert.True(VaultMountManager.IsWinFspInstalled(out _), "WinFsp is not installed.");
+
+        using var m = TestHelpers.NewManager(_appData, _sandbox);
+        var warnings = new List<string>();
+        m.StatusMessage += msg => warnings.Add(msg);
+
+        var vm = await m.ProtectFolderAsync(_vaultFolder, TestHelpers.DefaultPassword);
+        string storeDir = vm.VaultStoreDirectory;
+        string gcwalDir = VaultGroupJournal.GetJournalDirectory(storeDir);
+
+        // (a) Copy an active batch aside, let it checkpoint, write a newer version, drop old batch back, remount.
+        Assert.True(await m.UnlockVaultAsync(vm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+        string targetFile = Path.Combine(_vaultFolder, "versioned.txt");
+        byte[] oldBytes = Encoding.UTF8.GetBytes("version-1-old-rollback-bait");
+        File.WriteAllBytes(targetFile, oldBytes);
+
+        // Wait for group commit batch_00000001.wal + manifest.enc
+        var waitSw = Stopwatch.StartNew();
+        string? savedOldBatchPath = null;
+        while (waitSw.ElapsedMilliseconds < 2000)
+        {
+            if (Directory.Exists(gcwalDir))
+            {
+                savedOldBatchPath = Directory.GetFiles(gcwalDir, "batch_*.wal").FirstOrDefault();
+                if (savedOldBatchPath != null)
+                    break;
+            }
+            await Task.Delay(25);
+        }
+        Assert.NotNull(savedOldBatchPath);
+
+        string copiedOldBatch = Path.Combine(_sandbox, "stolen_batch_00000001.wal");
+        File.Copy(savedOldBatchPath!, copiedOldBatch, overwrite: true);
+
+        // Lock checkpoints batch 1 and cleans up gcwal.
+        Assert.Equal(LockAttemptResult.Locked, m.TryLockVault(vm.VaultId, force: false, out _));
+        Assert.False(Directory.Exists(gcwalDir));
+
+        // Re-unlock, overwrite targetFile with v2 AND write a second small file so session 2 writes batch >= 2.
+        Assert.True(await m.UnlockVaultAsync(vm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+        byte[] newBytes = Encoding.UTF8.GetBytes("version-2-authoritative-newer-content");
+        File.WriteAllBytes(targetFile, newBytes);
+        File.WriteAllBytes(Path.Combine(_vaultFolder, "second_file.txt"), Encoding.UTF8.GetBytes("session-2-file"));
+
+        string[] secondSessionBatches = Array.Empty<string>();
+        var wait2 = Stopwatch.StartNew();
+        while (wait2.ElapsedMilliseconds < 1500)
+        {
+            if (Directory.Exists(gcwalDir))
+            {
+                secondSessionBatches = Directory.GetFiles(gcwalDir, "batch_*.wal");
+                if (secondSessionBatches.Length > 0)
+                    break;
+            }
+            await Task.Delay(25);
+        }
+        Assert.NotEmpty(secondSessionBatches);
+        // Sequence numbers must never restart at 0 or 1 across mounts.
+        Assert.DoesNotContain(secondSessionBatches, p =>
+            Path.GetFileName(p).Equals("batch_00000001.wal", StringComparison.OrdinalIgnoreCase));
+
+        Assert.Equal(LockAttemptResult.Locked, m.TryLockVault(vm.VaultId, force: false, out _));
+
+        // Attacker plants stolen old batch_00000001.wal back into gcwal\ before next unlock.
+        Directory.CreateDirectory(gcwalDir);
+        File.Copy(copiedOldBatch, Path.Combine(gcwalDir, "batch_00000001.wal"), overwrite: true);
+
+        warnings.Clear();
+        Assert.True(await m.UnlockVaultAsync(vm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+        Assert.Equal(newBytes, File.ReadAllBytes(targetFile));
+        Assert.Contains(warnings, w => w.Contains("Rejected", StringComparison.OrdinalIgnoreCase));
+        Assert.False(File.Exists(Path.Combine(gcwalDir, "batch_00000001.wal")));
+
+        // (b) Rename batch_5 -> batch_9: create batch 5 explicitly via manifest+journal and verify rejection.
+        Assert.Equal(LockAttemptResult.Locked, m.TryLockVault(vm.VaultId, force: false, out _));
+        byte[] mk = VaultManager.UnwrapAndVerifyVaultMetadata(storeDir, TestHelpers.DefaultPassword, false, null, out _)!;
+        byte[] manifestKey = VaultCrypto.DeriveManifestKey(mk, vm.VaultId);
+        byte[] contentKey = VaultCrypto.DeriveContentRootKey(mk, vm.VaultId);
+        try
+        {
+            var manifest = VaultCrypto.LoadEncryptedManifest(Path.Combine(storeDir, "manifest.enc"), manifestKey, vm.VaultId);
+            Guid targetBlobId = manifest.Entries["\\versioned.txt"].BlobId;
+            string fakeBlobPath = Path.Combine(_sandbox, "temp5.fvb");
+            byte[] olderPayload = Encoding.UTF8.GetBytes("batch5-spoofed-as-batch9");
+            using (var s = ChunkedFileStore.CreateNew(fakeBlobPath, targetBlobId, contentKey, flushToDisk: true))
+                s.Write(0, olderPayload);
+            byte[] fvb5 = File.ReadAllBytes(fakeBlobPath);
+
+            // Bind batch 5 with sequence 5, then rename file on disk to batch_00000009.wal
+            string epoch = VaultGroupJournal.EnsureEpochInitialized(manifest);
+            VaultGroupJournal.WriteBatch(
+                storeDir,
+                epoch,
+                sequenceNumber: 5,
+                new Dictionary<Guid, byte[]> { [targetBlobId] = fvb5 },
+                manifestKey,
+                vm.VaultId);
+
+            string p5 = Path.Combine(gcwalDir, "batch_00000005.wal");
+            string p9 = Path.Combine(gcwalDir, "batch_00000009.wal");
+            File.Move(p5, p9, overwrite: true);
+
+            var replayWarnings = new List<string>();
+            var replayRes = VaultGroupJournal.ReplayPendingIfAny(storeDir, manifest, manifestKey, vm.VaultId, replayWarnings.Add);
+            Assert.NotEmpty(replayRes.Rejected);
+            Assert.Equal(0, replayRes.AppliedBlobCount);
+            Assert.Contains(replayRes.Rejected, r => r.FileName == "batch_00000009.wal");
+
+            // Unlock also confirms versioned.txt was NOT replaced by batch 5's payload
+            Assert.True(await m.UnlockVaultAsync(vm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+            Assert.Equal(newBytes, File.ReadAllBytes(targetFile));
+            Assert.Equal(LockAttemptResult.Locked, m.TryLockVault(vm.VaultId, force: false, out _));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(mk);
+            CryptographicOperations.ZeroMemory(manifestKey);
+            CryptographicOperations.ZeroMemory(contentKey);
+        }
+    }
+
     private static void CopyDirectory(string sourceDir, string destDir)
     {
         Directory.CreateDirectory(destDir);

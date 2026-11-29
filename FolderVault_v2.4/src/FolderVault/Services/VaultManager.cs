@@ -285,6 +285,7 @@ public sealed class VaultManager : IDisposable
             await Task.Run(() =>
             {
                 var manifest = new VaultManifest();
+                VaultGroupJournal.EnsureEpochInitialized(manifest);
                 long now = DateTime.UtcNow.ToFileTimeUtc();
                 manifest.Entries["\\"] = new VaultEntry
                 {
@@ -1371,7 +1372,19 @@ public sealed class VaultManager : IDisposable
                     manifestKey,
                     vaultId);
 
-                VaultGroupJournal.ReplayPendingIfAny(vm.VaultStoreDirectory, manifest, manifestKey, vaultId);
+                var replay = VaultGroupJournal.ReplayPendingIfAny(
+                    vm.VaultStoreDirectory,
+                    manifest,
+                    manifestKey,
+                    vaultId,
+                    msg => StatusMessage?.Invoke(msg));
+                if (replay.Rejected.Count > 0)
+                    StatusMessage?.Invoke($"Rejected {replay.Rejected.Count} invalid group journal batch(es) during unprotect.");
+                if (replay.AppliedWalPaths.Count > 0 || replay.HighestAppliedSeq > 0)
+                {
+                    VaultCrypto.SaveEncryptedManifest(Path.Combine(vm.VaultStoreDirectory, "manifest.enc"), manifest, manifestKey, vaultId);
+                    VaultGroupJournal.DeleteAppliedBatchFiles(vm.VaultStoreDirectory, replay.AppliedWalPaths);
+                }
 
                 Directory.CreateDirectory(stagingDir);
 

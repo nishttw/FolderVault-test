@@ -5,6 +5,9 @@ public sealed class VaultManifest
     public int ManifestVersion { get; set; } = 2;
     public long Revision { get; set; } = 1;
     public ulong NextFileIndex { get; set; } = 2; // 1 is reserved for root "\"
+    public string GroupJournalEpoch { get; set; } = string.Empty;
+    public long GroupJournalLastCheckpointedSeq { get; set; }
+    public long GroupJournalNextSeq { get; set; } = 1;
     public Dictionary<string, VaultEntry> Entries { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     public ulong AllocateFileIndex() => NextFileIndex++;

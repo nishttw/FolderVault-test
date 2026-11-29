@@ -56,11 +56,13 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
     private readonly System.Threading.Timer _groupCommitTimer;
     private long _pendingGcwalBytes;
     private long _gcwalTotalBytes;
-    private int _nextGcwalSeq = 1;
+    private long _highestUncheckpointedGcwalSeq;
     private int _gcwalFileCount;
     private bool _timerArmed;
     private bool _manifestDirty;
     private bool _disposed;
+
+    public IReadOnlyList<RejectedGroupBatch> RejectedGroupBatches { get; private set; } = Array.Empty<RejectedGroupBatch>();
 
     public DateTime LastActivityUtc { get; private set; } = DateTime.UtcNow;
 
@@ -199,7 +201,11 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
 
         if (_pendingGcwalBlobs.Count > 0)
         {
-            VaultGroupJournal.WriteBatch(_vaultStoreDir, _nextGcwalSeq++, _pendingGcwalBlobs, _manifestKey.Bytes, _vaultId);
+            string epoch = VaultGroupJournal.EnsureEpochInitialized(_manifest);
+            long seq = Math.Max(_manifest.GroupJournalLastCheckpointedSeq + 1, _manifest.GroupJournalNextSeq);
+            VaultGroupJournal.WriteBatch(_vaultStoreDir, epoch, seq, _pendingGcwalBlobs, _manifestKey.Bytes, _vaultId);
+            _manifest.GroupJournalNextSeq = seq + 1;
+            _highestUncheckpointedGcwalSeq = Math.Max(_highestUncheckpointedGcwalSeq, seq);
             _gcwalFileCount++;
             _gcwalTotalBytes += _pendingGcwalBytes;
             foreach (var kv in _pendingGcwalBlobs)
@@ -267,22 +273,39 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
 
         FlushBlobPathsParallel(toReopenAndFlush);
 
+        if (_highestUncheckpointedGcwalSeq > _manifest.GroupJournalLastCheckpointedSeq)
+        {
+            _manifest.GroupJournalLastCheckpointedSeq = _highestUncheckpointedGcwalSeq;
+            _manifestDirty = true;
+        }
+        if (_manifest.GroupJournalNextSeq <= _manifest.GroupJournalLastCheckpointedSeq)
+            _manifest.GroupJournalNextSeq = _manifest.GroupJournalLastCheckpointedSeq + 1;
+
+        if (_manifestDirty)
+            SaveManifestInternal();
+
         _gcwalResidentBlobs.Clear();
         _gcwalFileCount = 0;
         _gcwalTotalBytes = 0;
-        VaultGroupJournal.DeleteAllBatchFiles(_vaultStoreDir);
+        VaultGroupJournal.DeleteAppliedBatchFiles(_vaultStoreDir);
     }
 
     /// <summary>
-    /// v2.2 Fix #2 + v2.5 P2 + v2.6 2A-2 reconciliation: Replays any pending group write-ahead
-    /// batches first, then replays per-blob .wal files onto .fvb with keepWalOnRecovery=true and
-    /// reconciles any entry whose manifest size lags behind the blob's authenticated FVB2 header.
+    /// v2.2 Fix #2 + v2.5 P2 + v2.6 2A-2/2A-11 reconciliation: Replays any verified contiguous group
+    /// write-ahead batches (rejecting and reporting stale/renamed/tampered batches), then replays per-blob
+    /// .wal files onto .fvb with keepWalOnRecovery=true and reconciles manifest.enc BEFORE deleting applied logs.
     /// </summary>
     private void RecoverPendingJournalsInternal()
     {
-        VaultGroupJournal.ReplayPendingIfAny(_vaultStoreDir, _manifest, _manifestKey.Bytes, _vaultId, LogInfo);
+        var replay = VaultGroupJournal.ReplayPendingIfAny(_vaultStoreDir, _manifest, _manifestKey.Bytes, _vaultId, LogInfo);
+        RejectedGroupBatches = replay.Rejected;
 
-        bool manifestUpdated = false;
+        bool manifestUpdated = replay.AppliedWalPaths.Count > 0 || replay.HighestAppliedSeq > 0;
+        if (string.IsNullOrWhiteSpace(_manifest.GroupJournalEpoch))
+        {
+            VaultGroupJournal.EnsureEpochInitialized(_manifest);
+            manifestUpdated = true;
+        }
         var walFilesToCleanAfterManifestCommit = new List<string>();
 
         foreach (var entry in _manifest.Entries.Values.Where(e => !e.IsDirectory && e.BlobId != Guid.Empty))
@@ -321,6 +344,8 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         // Persist manifest.enc durably BEFORE deleting any recovered .wal journals!
         if (manifestUpdated)
             SaveManifestInternal();
+
+        VaultGroupJournal.DeleteAppliedBatchFiles(_vaultStoreDir, replay.AppliedWalPaths);
 
         foreach (string walPath in walFilesToCleanAfterManifestCommit)
         {
@@ -550,7 +575,12 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
     {
         var snapshot = new VaultManifest
         {
-            NextFileIndex = _manifest.NextFileIndex
+            ManifestVersion = _manifest.ManifestVersion,
+            Revision = _manifest.Revision,
+            NextFileIndex = _manifest.NextFileIndex,
+            GroupJournalEpoch = _manifest.GroupJournalEpoch,
+            GroupJournalLastCheckpointedSeq = _manifest.GroupJournalLastCheckpointedSeq,
+            GroupJournalNextSeq = _manifest.GroupJournalNextSeq
         };
         foreach (var kv in _manifest.Entries)
         {
@@ -571,6 +601,7 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             ? _manifest
             : BuildCommittedManifestSnapshot();
         VaultCrypto.SaveEncryptedManifest(_manifestPath, manifestToSave, _manifestKey.Bytes, _vaultId);
+        _manifest.Revision = manifestToSave.Revision;
         _manifestDirty = false;
 
         if (_pendingWalCleanupBlobs.Count > 0)
