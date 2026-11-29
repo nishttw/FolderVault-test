@@ -851,7 +851,9 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             NextFileIndex = _manifest.NextFileIndex,
             GroupJournalEpoch = _manifest.GroupJournalEpoch,
             GroupJournalLastCheckpointedSeq = _manifest.GroupJournalLastCheckpointedSeq,
-            GroupJournalNextSeq = _manifest.GroupJournalNextSeq
+            GroupJournalNextSeq = _manifest.GroupJournalNextSeq,
+            MetadataMacRequired = _manifest.MetadataMacRequired,
+            MinMetadataFormatVersion = _manifest.MinMetadataFormatVersion
         };
         foreach (var kv in _manifest.Entries)
         {

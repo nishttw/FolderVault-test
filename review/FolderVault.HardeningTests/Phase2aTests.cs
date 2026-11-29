@@ -160,12 +160,14 @@ public sealed class Phase2aTests : IDisposable
                 File.WriteAllBytes(Path.Combine(_vaultFolder, name), data);
             }
 
-            // Wait up to 950 ms (< 1 s crash rule) for group commit to flush finalized batch_*.wal (delta + blobs).
+            // Wait up to 950 ms (< 1 s crash rule) and at least one full group-commit interval (500 ms > 350 ms)
+            // after closing the final file so an earlier timer split during the loop never misses later files.
             string gcwalLiveDir = VaultGroupJournal.GetJournalDirectory(storeDir);
             var waitSw = Stopwatch.StartNew();
             while (waitSw.ElapsedMilliseconds < 950)
             {
-                if (Directory.Exists(gcwalLiveDir) &&
+                if (waitSw.ElapsedMilliseconds >= 500 &&
+                    Directory.Exists(gcwalLiveDir) &&
                     Directory.GetFiles(gcwalLiveDir, "batch_*.wal").Length > 0 &&
                     Directory.GetFiles(gcwalLiveDir, "*.tmp").Length == 0)
                 {
