@@ -11,8 +11,6 @@ public static class ShellIntegration
 {
     public const string Extension = ".fvault";
     public const string ProgId = "FolderVault.ProtectedFolder";
-    private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string RunValueName = "FolderVault";
 
     [DllImport("shell32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     private static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
@@ -104,16 +102,6 @@ public static class ShellIntegration
         Registry.CurrentUser.DeleteSubKeyTree($@"Software\Classes\{Extension}", throwOnMissingSubKey: false);
         Registry.CurrentUser.DeleteSubKeyTree($@"Software\Classes\{ProgId}", throwOnMissingSubKey: false);
         NotifyShellAssociationChanged();
-    }
-
-    public static void SetStartWithWindows(bool enable, string exePath)
-    {
-        using var runKey = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true)
-                           ?? Registry.CurrentUser.CreateSubKey(RunKeyPath);
-        if (enable)
-            runKey.SetValue(RunValueName, $"\"{exePath}\" --minimized");
-        else
-            runKey.DeleteValue(RunValueName, throwOnMissingValue: false);
     }
 
     private static void NotifyShellAssociationChanged()
