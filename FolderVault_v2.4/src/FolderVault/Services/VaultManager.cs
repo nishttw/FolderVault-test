@@ -373,7 +373,7 @@ public sealed class VaultManager : IDisposable
                 }
 
                 VaultCrypto.SaveEncryptedManifest(Path.Combine(vaultStoreDir, "manifest.enc"), manifest, manifestKey, vaultId);
-                SaveVaultMetadataAtomic(vaultStoreDir, metadata);
+                SaveVaultMetadataAtomic(vaultStoreDir, metadata, masterKey);
 
                 if (simulatePowerLossAfterPhase == ProtectionTransactionPhase.Encrypting)
                     throw new SimulatedPowerLossException(ProtectionTransactionPhase.Encrypting);
@@ -754,10 +754,10 @@ public sealed class VaultManager : IDisposable
         if (!Directory.Exists(vaultStoreDir))
             throw new DirectoryNotFoundException($"Vault store directory missing: {vaultStoreDir}");
 
-        VaultMetadata diskMeta = LoadVaultMetadataWithRecovery(vaultStoreDir);
-        byte[]? masterKey = VaultCrypto.TryUnwrapMasterKey(passwordUtf8, diskMeta);
+        byte[]? masterKey = UnwrapAndVerifyVaultMetadata(
+            vaultStoreDir, passwordUtf8, allowUpgradeLegacyMac: false, notify: null, out VaultMetadata diskMeta);
         if (masterKey == null)
-            return false; // Wrong password or tampered vault.meta AAD
+            return false; // Wrong password or tampered wrapped key
 
         byte[] manifestKey = VaultCrypto.DeriveManifestKey(masterKey, diskMeta.VaultId);
         byte[] contentRootKey = VaultCrypto.DeriveContentRootKey(masterKey, diskMeta.VaultId);
@@ -1041,8 +1041,8 @@ public sealed class VaultManager : IDisposable
         byte[] passwordUtf8,
         Dictionary<string, byte[]> expectedHashes)
     {
-        VaultMetadata diskMeta = LoadVaultMetadataWithRecovery(vaultStoreDir);
-        byte[]? verifiedMk = VaultCrypto.TryUnwrapMasterKey(passwordUtf8, diskMeta);
+        byte[]? verifiedMk = UnwrapAndVerifyVaultMetadata(
+            vaultStoreDir, passwordUtf8, allowUpgradeLegacyMac: false, notify: null, out VaultMetadata diskMeta);
         if (verifiedMk == null)
             throw new CryptographicException("Independent verification failed: unable to unwrap Master Key from disk.");
 
@@ -1126,8 +1126,10 @@ public sealed class VaultManager : IDisposable
                 "WinFsp is not installed. Please install WinFsp from https://winfsp.dev/rel/ to mount protected folders.");
         }
 
-        VaultMetadata metadata = LoadVaultMetadataWithRecovery(vm.VaultStoreDirectory);
-        byte[]? masterKey = await Task.Run(() => VaultCrypto.TryUnwrapMasterKey(passwordUtf8, metadata));
+        VaultMetadata metadata = null!;
+        byte[]? masterKey = await Task.Run(() => UnwrapAndVerifyVaultMetadata(
+            vm.VaultStoreDirectory, passwordUtf8, allowUpgradeLegacyMac: true,
+            msg => StatusMessage?.Invoke(msg), out metadata));
         if (masterKey == null)
             return false;
 
@@ -1144,7 +1146,7 @@ public sealed class VaultManager : IDisposable
                     await Task.Run(() =>
                     {
                         VaultCrypto.WrapMasterKey(passwordUtf8, masterKey, metadata);
-                        SaveVaultMetadataAtomic(vm.VaultStoreDirectory, metadata);
+                        SaveVaultMetadataAtomic(vm.VaultStoreDirectory, metadata, masterKey);
                     });
                     vm.OriginalFolderPath = metadata.OriginalFolderPath;
                     vm.DisplayName = metadata.DisplayName;
@@ -1206,8 +1208,9 @@ public sealed class VaultManager : IDisposable
         var vm = Vaults.FirstOrDefault(v => v.VaultId == vaultId)
                  ?? throw new InvalidOperationException("Protected folder not found in registry.");
 
-        VaultMetadata metadata = LoadVaultMetadataWithRecovery(vm.VaultStoreDirectory);
-        byte[]? masterKey = await Task.Run(() => VaultCrypto.TryUnwrapMasterKey(passwordUtf8, metadata));
+        byte[]? masterKey = await Task.Run(() => UnwrapAndVerifyVaultMetadata(
+            vm.VaultStoreDirectory, passwordUtf8, allowUpgradeLegacyMac: true,
+            msg => StatusMessage?.Invoke(msg), out _));
         if (masterKey == null)
             return false;
 
@@ -1303,8 +1306,10 @@ public sealed class VaultManager : IDisposable
         var vm = Vaults.FirstOrDefault(v => v.VaultId == vaultId)
                  ?? throw new InvalidOperationException("Protected folder not found.");
 
-        VaultMetadata metadata = LoadVaultMetadataWithRecovery(vm.VaultStoreDirectory);
-        byte[]? masterKey = await Task.Run(() => VaultCrypto.TryUnwrapMasterKey(currentPasswordUtf8, metadata));
+        VaultMetadata metadata = null!;
+        byte[]? masterKey = await Task.Run(() => UnwrapAndVerifyVaultMetadata(
+            vm.VaultStoreDirectory, currentPasswordUtf8, allowUpgradeLegacyMac: true,
+            msg => StatusMessage?.Invoke(msg), out metadata));
         if (masterKey == null)
             return false;
 
@@ -1313,7 +1318,7 @@ public sealed class VaultManager : IDisposable
             await Task.Run(() =>
             {
                 VaultCrypto.WrapMasterKey(newPasswordUtf8, masterKey, metadata);
-                SaveVaultMetadataAtomic(vm.VaultStoreDirectory, metadata, syncBackupToNewCommitted: true);
+                SaveVaultMetadataAtomic(vm.VaultStoreDirectory, metadata, masterKey, syncBackupToNewCommitted: true);
             });
 
             StatusMessage?.Invoke($"Password updated for '{vm.DisplayName}' (previous password revoked).");
@@ -1344,8 +1349,10 @@ public sealed class VaultManager : IDisposable
                 throw new IOException($"Cannot remove protection while {handles} file(s) are still open in '{vm.DisplayName}'. Close them first.");
         }
 
-        VaultMetadata metadata = LoadVaultMetadataWithRecovery(vm.VaultStoreDirectory);
-        byte[]? masterKey = await Task.Run(() => VaultCrypto.TryUnwrapMasterKey(passwordUtf8, metadata));
+        VaultMetadata metadata = null!;
+        byte[]? masterKey = await Task.Run(() => UnwrapAndVerifyVaultMetadata(
+            vm.VaultStoreDirectory, passwordUtf8, allowUpgradeLegacyMac: false,
+            msg => StatusMessage?.Invoke(msg), out metadata));
         if (masterKey == null)
             return (false, null);
 
@@ -1630,6 +1637,108 @@ public sealed class VaultManager : IDisposable
         }
     }
 
+    public static byte[]? UnwrapAndVerifyVaultMetadata(
+        string vaultStoreDir,
+        byte[] passwordUtf8,
+        bool allowUpgradeLegacyMac,
+        Action<string>? notify,
+        out VaultMetadata metadata)
+    {
+        string primary = Path.Combine(vaultStoreDir, "vault.meta");
+        string backup = Path.Combine(vaultStoreDir, "vault.meta.bak");
+
+        byte[]? rawPrimary = null;
+        Exception? primaryError = null;
+        if (File.Exists(primary))
+        {
+            try
+            {
+                rawPrimary = File.ReadAllBytes(primary);
+                byte[]? mk = VaultCrypto.TryUnwrapAndAuthenticateMetadata(
+                    passwordUtf8, rawPrimary, out metadata, out bool needsLegacyMac);
+                if (mk != null)
+                {
+                    if (needsLegacyMac && allowUpgradeLegacyMac)
+                    {
+                        SaveVaultMetadataAtomic(vaultStoreDir, metadata, mk, syncBackupToNewCommitted: true);
+                        notify?.Invoke($"Security upgrade: added tamper-detection MAC to vault metadata for '{metadata.DisplayName}'.");
+                    }
+                    return mk;
+                }
+            }
+            catch (Exception ex)
+            {
+                primaryError = ex;
+            }
+        }
+        else
+        {
+            primaryError = new FileNotFoundException("Primary vault.meta is missing.", primary);
+        }
+
+        if (File.Exists(backup))
+        {
+            byte[] rawBackup = File.ReadAllBytes(backup);
+            bool backupIdentical = rawPrimary != null && rawBackup.AsSpan().SequenceEqual(rawPrimary);
+            if (!backupIdentical || primaryError != null)
+            {
+                try
+                {
+                    byte[]? mkBak = VaultCrypto.TryUnwrapAndAuthenticateMetadata(
+                        passwordUtf8, rawBackup, out VaultMetadata bakMeta, out bool bakLegacyMac);
+                    if (mkBak != null)
+                    {
+                        PreserveDamagedMetadataIfPresent(primary);
+                        if (bakLegacyMac && allowUpgradeLegacyMac)
+                        {
+                            SaveVaultMetadataAtomic(vaultStoreDir, bakMeta, mkBak, syncBackupToNewCommitted: true);
+                        }
+                        else
+                        {
+                            WriteAllBytesFlushed(primary + ".tmp", rawBackup);
+                            File.Move(primary + ".tmp", primary, overwrite: true);
+                        }
+
+                        string reason = primaryError != null
+                            ? $"Primary vault.meta was damaged or tampered ({primaryError.Message})"
+                            : "Primary vault.meta failed verification";
+                        notify?.Invoke($"{reason}; restored verified vault.meta.bak (damaged copy preserved).");
+                        metadata = bakMeta;
+                        return mkBak;
+                    }
+                }
+                catch (Exception bakEx)
+                {
+                    if (primaryError != null)
+                        throw new CryptographicException($"Vault metadata and backup are damaged or tampered: {primaryError.Message}", primaryError);
+                    throw new CryptographicException($"Vault metadata backup is damaged or tampered: {bakEx.Message}", bakEx);
+                }
+            }
+        }
+
+        if (primaryError != null)
+            throw new CryptographicException($"Vault metadata is damaged or tampered: {primaryError.Message}", primaryError);
+
+        metadata = rawPrimary != null
+            ? VaultCrypto.ParseVaultMetadataStrict(rawPrimary)
+            : new VaultMetadata();
+        return null;
+    }
+
+    private static void PreserveDamagedMetadataIfPresent(string primaryPath)
+    {
+        if (!File.Exists(primaryPath))
+            return;
+        try
+        {
+            string damagedPath = primaryPath + $".damaged-{DateTime.UtcNow:yyyyMMddHHmmssfff}";
+            if (File.Exists(damagedPath))
+                damagedPath = primaryPath + $".damaged-{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}";
+            File.Move(primaryPath, damagedPath, overwrite: false);
+        }
+        catch { }
+    }
+
     public static VaultMetadata LoadVaultMetadataWithRecovery(string vaultStoreDir)
     {
         string primary = Path.Combine(vaultStoreDir, "vault.meta");
@@ -1655,23 +1764,28 @@ public sealed class VaultManager : IDisposable
         try
         {
             byte[] bytes = File.ReadAllBytes(path);
-            if (bytes.Length == 0) return false;
-            var parsed = JsonSerializer.Deserialize<VaultMetadata>(bytes);
-            if (parsed == null || string.IsNullOrWhiteSpace(parsed.VaultId) || string.IsNullOrWhiteSpace(parsed.WrappedMasterKeyBase64))
-                return false;
-            meta = parsed;
+            meta = VaultCrypto.ParseVaultMetadataStrict(bytes);
             return true;
         }
         catch { return false; }
     }
 
     public static void SaveVaultMetadataAtomic(string vaultStoreDir, VaultMetadata metadata, bool syncBackupToNewCommitted = true)
+        => SaveVaultMetadataAtomic(vaultStoreDir, metadata, masterKey: null, syncBackupToNewCommitted);
+
+    public static void SaveVaultMetadataAtomic(
+        string vaultStoreDir,
+        VaultMetadata metadata,
+        byte[]? masterKey,
+        bool syncBackupToNewCommitted = true)
     {
         string primary = Path.Combine(vaultStoreDir, "vault.meta");
         string tmp = Path.Combine(vaultStoreDir, "vault.meta.tmp");
         string backup = Path.Combine(vaultStoreDir, "vault.meta.bak");
 
-        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(metadata, JsonOpts);
+        byte[] payload = masterKey != null
+            ? VaultCrypto.SerializeAuthenticatedMetadata(metadata, masterKey, JsonOpts)
+            : SerializePreservingExistingMacBytes(primary, metadata);
         WriteAllBytesFlushed(tmp, payload);
 
         if (File.Exists(primary) && TryLoadMetadataFile(primary, out _))
@@ -1685,6 +1799,29 @@ public sealed class VaultManager : IDisposable
             WriteAllBytesFlushed(bakTmp, payload);
             File.Move(bakTmp, backup, overwrite: true);
         }
+    }
+
+    private static byte[] SerializePreservingExistingMacBytes(string primaryPath, VaultMetadata metadata)
+    {
+        if (File.Exists(primaryPath) && !string.IsNullOrEmpty(metadata.MetadataMacBase64))
+        {
+            try
+            {
+                byte[] existingRaw = File.ReadAllBytes(primaryPath);
+                VaultMetadata existingMeta = VaultCrypto.ParseVaultMetadataStrict(existingRaw);
+                if (string.Equals(existingMeta.MetadataMacBase64, metadata.MetadataMacBase64, StringComparison.Ordinal) &&
+                    string.Equals(existingMeta.VaultId, metadata.VaultId, StringComparison.Ordinal) &&
+                    string.Equals(existingMeta.OriginalFolderPath, metadata.OriginalFolderPath, StringComparison.Ordinal) &&
+                    string.Equals(existingMeta.DisplayName, metadata.DisplayName, StringComparison.Ordinal) &&
+                    string.Equals(existingMeta.WrappedMasterKeyBase64, metadata.WrappedMasterKeyBase64, StringComparison.Ordinal))
+                {
+                    return existingRaw;
+                }
+            }
+            catch { }
+        }
+
+        return JsonSerializer.SerializeToUtf8Bytes(metadata, JsonOpts);
     }
 
     private static void WriteAllBytesFlushed(string path, byte[] bytes)

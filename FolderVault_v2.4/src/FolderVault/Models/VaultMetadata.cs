@@ -24,6 +24,10 @@ public sealed class VaultMetadata
     public string WrapNonceBase64 { get; set; } = string.Empty;       // 12 bytes
     public string WrappedMasterKeyBase64 { get; set; } = string.Empty; // 32 bytes
     public string WrapTagBase64 { get; set; } = string.Empty;         // 16 bytes
+
+    // HMAC-SHA256 authenticating the exact serialized vault.meta file bytes (excluding this field value)
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? MetadataMacBase64 { get; set; }
 }
 
 /// <summary>

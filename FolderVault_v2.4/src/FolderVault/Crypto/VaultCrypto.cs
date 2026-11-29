@@ -55,7 +55,9 @@ public static class VaultCrypto
     private static readonly byte[] ContentRootKeyInfo = Encoding.UTF8.GetBytes("FolderVault-v2-ContentRootKey");
     private static readonly byte[] FileKeyInfo = Encoding.UTF8.GetBytes("FolderVault-v2-FileKey");
     private static readonly byte[] HeaderMacKeyInfo = Encoding.UTF8.GetBytes("FolderVault-v2-HeaderMacKey");
+    private static readonly byte[] MetaMacKeyInfo = Encoding.UTF8.GetBytes("FolderVault:v2:META-MAC");
     private static readonly byte[] ManifestMagic = Encoding.ASCII.GetBytes("FVM2");
+    private static readonly string MetadataMacPlaceholder = new string('A', 43) + "=";
 
     public static void ValidateKdfParameters(VaultMetadata metadata)
     {
@@ -199,6 +201,317 @@ public static class VaultCrypto
 
     public static byte[] DeriveHeaderMacKey(byte[] fileKey, Guid blobId)
         => HKDF.DeriveKey(HashAlgorithmName.SHA256, fileKey, KeySizeBytes, blobId.ToByteArray(), HeaderMacKeyInfo);
+
+    public static byte[] DeriveMetaMacKey(byte[] masterKey, string vaultId)
+        => HKDF.DeriveKey(HashAlgorithmName.SHA256, masterKey, KeySizeBytes, Encoding.UTF8.GetBytes(vaultId), MetaMacKeyInfo);
+
+    public static VaultMetadata ParseVaultMetadataStrict(byte[] rawBytes)
+    {
+        ParseVaultMetadataStrict(rawBytes, out VaultMetadata metadata, out _, out _);
+        return metadata;
+    }
+
+    /// <summary>
+    /// Strictly parses vault.meta bytes without allowing trailing data, comments, unknown fields,
+    /// duplicate fields, or non-canonical Base64 values, and returns the exact byte range of
+    /// MetadataMacBase64's string value for full-file HMAC authentication.
+    /// </summary>
+    public static void ParseVaultMetadataStrict(
+        byte[] rawBytes,
+        out VaultMetadata metadata,
+        out int macValueStart,
+        out int macValueLength)
+    {
+        if (rawBytes == null || rawBytes.Length == 0)
+            throw new CryptographicException("Vault metadata is damaged or tampered: empty file.");
+        if (rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF)
+            throw new CryptographicException("Vault metadata is damaged or tampered: unexpected UTF-8 BOM.");
+
+        var meta = new VaultMetadata();
+        var seenExact = new HashSet<string>(StringComparer.Ordinal);
+        var seenIgnoreCase = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        macValueStart = -1;
+        macValueLength = 0;
+
+        try
+        {
+            var reader = new Utf8JsonReader(rawBytes, new JsonReaderOptions
+            {
+                AllowTrailingCommas = false,
+                CommentHandling = JsonCommentHandling.Disallow
+            });
+
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+                throw new CryptographicException("Vault metadata is damaged or tampered: root JSON object expected.");
+
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.EndObject)
+                    break;
+
+                if (reader.TokenType != JsonTokenType.PropertyName)
+                    throw new CryptographicException("Vault metadata is damaged or tampered: property name expected.");
+
+                string propName = reader.GetString()
+                    ?? throw new CryptographicException("Vault metadata is damaged or tampered: null property name.");
+
+                if (!seenExact.Add(propName) || !seenIgnoreCase.Add(propName))
+                    throw new CryptographicException($"Vault metadata is damaged or tampered: duplicate field '{propName}'.");
+
+                if (!reader.Read())
+                    throw new CryptographicException($"Vault metadata is damaged or tampered: missing value for '{propName}'.");
+
+                switch (propName)
+                {
+                    case nameof(VaultMetadata.FormatVersion):
+                        if (reader.TokenType != JsonTokenType.Number || !reader.TryGetInt32(out int fv) || fv < 2 || fv > 3)
+                            throw new CryptographicException("Vault metadata is damaged or tampered: invalid FormatVersion.");
+                        meta.FormatVersion = fv;
+                        break;
+
+                    case nameof(VaultMetadata.VaultId):
+                        meta.VaultId = ReadRequiredString(ref reader, propName);
+                        break;
+
+                    case nameof(VaultMetadata.DisplayName):
+                        meta.DisplayName = ReadNonNullString(ref reader, propName);
+                        break;
+
+                    case nameof(VaultMetadata.OriginalFolderPath):
+                        meta.OriginalFolderPath = ReadRequiredString(ref reader, propName);
+                        break;
+
+                    case nameof(VaultMetadata.CreatedUtc):
+                        if (reader.TokenType != JsonTokenType.String || !reader.TryGetDateTime(out DateTime created))
+                            throw new CryptographicException("Vault metadata is damaged or tampered: invalid CreatedUtc.");
+                        meta.CreatedUtc = created.ToUniversalTime();
+                        break;
+
+                    case nameof(VaultMetadata.LastPasswordChangeUtc):
+                        if (reader.TokenType != JsonTokenType.String || !reader.TryGetDateTime(out DateTime pwChanged))
+                            throw new CryptographicException("Vault metadata is damaged or tampered: invalid LastPasswordChangeUtc.");
+                        meta.LastPasswordChangeUtc = pwChanged.ToUniversalTime();
+                        break;
+
+                    case nameof(VaultMetadata.KdfAlgorithm):
+                        string alg = ReadRequiredString(ref reader, propName);
+                        if (!string.Equals(alg, "Argon2id", StringComparison.Ordinal))
+                            throw new CryptographicException("Vault metadata is damaged or tampered: unsupported KdfAlgorithm.");
+                        meta.KdfAlgorithm = alg;
+                        break;
+
+                    case nameof(VaultMetadata.KdfMemoryKiB):
+                        if (reader.TokenType != JsonTokenType.Number || !reader.TryGetInt32(out int mem))
+                            throw new CryptographicException("Vault metadata is damaged or tampered: invalid KdfMemoryKiB.");
+                        meta.KdfMemoryKiB = mem;
+                        break;
+
+                    case nameof(VaultMetadata.KdfIterations):
+                        if (reader.TokenType != JsonTokenType.Number || !reader.TryGetInt32(out int iter))
+                            throw new CryptographicException("Vault metadata is damaged or tampered: invalid KdfIterations.");
+                        meta.KdfIterations = iter;
+                        break;
+
+                    case nameof(VaultMetadata.KdfParallelism):
+                        if (reader.TokenType != JsonTokenType.Number || !reader.TryGetInt32(out int par))
+                            throw new CryptographicException("Vault metadata is damaged or tampered: invalid KdfParallelism.");
+                        meta.KdfParallelism = par;
+                        break;
+
+                    case nameof(VaultMetadata.SaltBase64):
+                        string saltB64 = ReadRequiredString(ref reader, propName);
+                        DecodeCanonicalBase64(saltB64, SaltSizeBytes, propName);
+                        meta.SaltBase64 = saltB64;
+                        break;
+
+                    case nameof(VaultMetadata.WrapNonceBase64):
+                        string nonceB64 = ReadRequiredString(ref reader, propName);
+                        DecodeCanonicalBase64(nonceB64, NonceSizeBytes, propName);
+                        meta.WrapNonceBase64 = nonceB64;
+                        break;
+
+                    case nameof(VaultMetadata.WrappedMasterKeyBase64):
+                        string wrappedB64 = ReadRequiredString(ref reader, propName);
+                        DecodeCanonicalBase64(wrappedB64, KeySizeBytes, propName);
+                        meta.WrappedMasterKeyBase64 = wrappedB64;
+                        break;
+
+                    case nameof(VaultMetadata.WrapTagBase64):
+                        string tagB64 = ReadRequiredString(ref reader, propName);
+                        DecodeCanonicalBase64(tagB64, TagSizeBytes, propName);
+                        meta.WrapTagBase64 = tagB64;
+                        break;
+
+                    case nameof(VaultMetadata.MetadataMacBase64):
+                        if (reader.TokenType != JsonTokenType.String || reader.ValueIsEscaped)
+                            throw new CryptographicException("Vault metadata is damaged or tampered: invalid MetadataMacBase64 encoding.");
+                        string macB64 = reader.GetString() ?? string.Empty;
+                        DecodeCanonicalBase64(macB64, KeySizeBytes, propName);
+                        int valStart = checked((int)reader.TokenStartIndex + 1);
+                        int valLen = reader.ValueSpan.Length;
+                        if (valStart <= 0 || valStart + valLen >= rawBytes.Length ||
+                            rawBytes[valStart - 1] != (byte)'"' || rawBytes[valStart + valLen] != (byte)'"' ||
+                            !reader.ValueSpan.SequenceEqual(rawBytes.AsSpan(valStart, valLen)))
+                        {
+                            throw new CryptographicException("Vault metadata is damaged or tampered: invalid MetadataMacBase64 slice.");
+                        }
+                        macValueStart = valStart;
+                        macValueLength = valLen;
+                        meta.MetadataMacBase64 = macB64;
+                        break;
+
+                    default:
+                        throw new CryptographicException($"Vault metadata is damaged or tampered: unexpected field '{propName}'.");
+                }
+            }
+
+            if (reader.Read())
+                throw new CryptographicException("Vault metadata is damaged or tampered: trailing content after JSON object.");
+        }
+        catch (JsonException ex)
+        {
+            throw new CryptographicException($"Vault metadata is damaged or tampered: invalid JSON ({ex.Message}).", ex);
+        }
+
+        string[] requiredFields =
+        {
+            nameof(VaultMetadata.FormatVersion),
+            nameof(VaultMetadata.VaultId),
+            nameof(VaultMetadata.DisplayName),
+            nameof(VaultMetadata.OriginalFolderPath),
+            nameof(VaultMetadata.CreatedUtc),
+            nameof(VaultMetadata.LastPasswordChangeUtc),
+            nameof(VaultMetadata.KdfAlgorithm),
+            nameof(VaultMetadata.KdfMemoryKiB),
+            nameof(VaultMetadata.KdfIterations),
+            nameof(VaultMetadata.KdfParallelism),
+            nameof(VaultMetadata.SaltBase64),
+            nameof(VaultMetadata.WrapNonceBase64),
+            nameof(VaultMetadata.WrappedMasterKeyBase64),
+            nameof(VaultMetadata.WrapTagBase64)
+        };
+        foreach (string req in requiredFields)
+        {
+            if (!seenExact.Contains(req))
+                throw new CryptographicException($"Vault metadata is damaged or tampered: missing required field '{req}'.");
+        }
+
+        ValidateKdfParameters(meta);
+        metadata = meta;
+    }
+
+    public static byte[] SerializeAuthenticatedMetadata(
+        VaultMetadata metadata,
+        byte[] masterKey,
+        JsonSerializerOptions? jsonOpts = null)
+    {
+        if (masterKey == null || masterKey.Length != KeySizeBytes)
+            throw new ArgumentException("Master key must be 32 bytes.", nameof(masterKey));
+
+        metadata.MetadataMacBase64 = MetadataMacPlaceholder;
+        byte[] raw = JsonSerializer.SerializeToUtf8Bytes(metadata, jsonOpts);
+        ParseVaultMetadataStrict(raw, out _, out int macStart, out int macLen);
+
+        byte[] macInput = (byte[])raw.Clone();
+        byte[] macKey = DeriveMetaMacKey(masterKey, metadata.VaultId);
+        try
+        {
+            Array.Clear(macInput, macStart, macLen);
+            byte[] mac = HMACSHA256.HashData(macKey, macInput);
+            string macB64 = Convert.ToBase64String(mac);
+            byte[] macAscii = Encoding.ASCII.GetBytes(macB64);
+            if (macAscii.Length != macLen)
+                throw new InvalidOperationException("Unexpected MetadataMacBase64 length.");
+            macAscii.CopyTo(raw.AsSpan(macStart, macLen));
+            metadata.MetadataMacBase64 = macB64;
+            return raw;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(macInput);
+            CryptographicOperations.ZeroMemory(macKey);
+        }
+    }
+
+    public static byte[]? TryUnwrapAndAuthenticateMetadata(
+        byte[] passwordUtf8,
+        byte[] rawMetaBytes,
+        out VaultMetadata metadata,
+        out bool needsLegacyMacUpgrade)
+    {
+        ParseVaultMetadataStrict(rawMetaBytes, out metadata, out int macStart, out int macLen);
+        byte[]? masterKey = TryUnwrapMasterKey(passwordUtf8, metadata);
+        if (masterKey == null)
+        {
+            needsLegacyMacUpgrade = false;
+            return null;
+        }
+
+        if (macStart < 0 || metadata.MetadataMacBase64 == null)
+        {
+            needsLegacyMacUpgrade = true;
+            return masterKey;
+        }
+
+        byte[] macInput = (byte[])rawMetaBytes.Clone();
+        byte[] macKey = DeriveMetaMacKey(masterKey, metadata.VaultId);
+        try
+        {
+            Array.Clear(macInput, macStart, macLen);
+            byte[] expectedMac = HMACSHA256.HashData(macKey, macInput);
+            byte[] actualMac = Convert.FromBase64String(metadata.MetadataMacBase64);
+            if (!CryptographicOperations.FixedTimeEquals(expectedMac, actualMac))
+            {
+                CryptographicOperations.ZeroMemory(masterKey);
+                throw new CryptographicException("Vault metadata is damaged or tampered (MAC verification failed).");
+            }
+            needsLegacyMacUpgrade = false;
+            return masterKey;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(macInput);
+            CryptographicOperations.ZeroMemory(macKey);
+        }
+    }
+
+    private static string ReadRequiredString(ref Utf8JsonReader reader, string propName)
+    {
+        if (reader.TokenType != JsonTokenType.String)
+            throw new CryptographicException($"Vault metadata is damaged or tampered: string expected for '{propName}'.");
+        string? s = reader.GetString();
+        if (string.IsNullOrWhiteSpace(s))
+            throw new CryptographicException($"Vault metadata is damaged or tampered: empty '{propName}'.");
+        return s;
+    }
+
+    private static string ReadNonNullString(ref Utf8JsonReader reader, string propName)
+    {
+        if (reader.TokenType != JsonTokenType.String)
+            throw new CryptographicException($"Vault metadata is damaged or tampered: string expected for '{propName}'.");
+        return reader.GetString() ?? string.Empty;
+    }
+
+    private static byte[] DecodeCanonicalBase64(string? value, int expectedDecodedLength, string fieldName)
+    {
+        if (string.IsNullOrEmpty(value))
+            throw new CryptographicException($"Vault metadata is damaged or tampered: missing '{fieldName}'.");
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
+            if (!ok)
+                throw new CryptographicException($"Vault metadata is damaged or tampered: non-canonical base64 character in '{fieldName}'.");
+        }
+        byte[] decoded;
+        try { decoded = Convert.FromBase64String(value); }
+        catch (FormatException ex) { throw new CryptographicException($"Vault metadata is damaged or tampered: invalid base64 in '{fieldName}'.", ex); }
+
+        if (decoded.Length != expectedDecodedLength || !string.Equals(Convert.ToBase64String(decoded), value, StringComparison.Ordinal))
+            throw new CryptographicException($"Vault metadata is damaged or tampered: non-canonical base64 padding or length in '{fieldName}'.");
+
+        return decoded;
+    }
 
     public static void SaveEncryptedManifest(string manifestPath, VaultManifest manifest, byte[] manifestKey, string vaultId)
     {

@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Text;
 using FolderVault.Crypto;
 using FolderVault.FileSystem;
+using FolderVault.Models;
 using FolderVault.Services;
 using Microsoft.Win32;
 using Xunit;
@@ -221,6 +223,93 @@ public sealed class Phase2aTests : IDisposable
 
         string userMsg = SafeExceptionLogger.BuildUserErrorMessage("Unexpected failure.", logDir);
         Assert.Contains(logDir, userMsg);
+    }
+
+    [Fact]
+    public async Task Phase2a_2A14_VaultMetadata_RejectsAnyBitFlipStrictJsonAndUpgradesLegacyOnce()
+    {
+        Assert.True(VaultMountManager.IsWinFspInstalled(out _), "WinFsp is not installed.");
+        using var m = TestHelpers.NewManager(_appData, _sandbox);
+        var vm = await m.ProtectFolderAsync(_vaultFolder, TestHelpers.DefaultPassword);
+        string metaPath = Path.Combine(vm.VaultStoreDirectory, "vault.meta");
+        string bakPath = Path.Combine(vm.VaultStoreDirectory, "vault.meta.bak");
+
+        byte[] cleanRaw = File.ReadAllBytes(metaPath);
+        string cleanJson = Encoding.UTF8.GetString(cleanRaw);
+        Assert.Contains("\"MetadataMacBase64\"", cleanJson);
+
+        // Remove .bak when testing isolated primary tamper cases
+        File.Delete(bakPath);
+
+        string[] tamperStrings =
+        {
+            cleanJson.Replace($"\"DisplayName\": \"{vm.DisplayName}\"", "\"DisplayName\": \"Xampered\""),
+            cleanJson.Replace("\"KdfAlgorithm\": \"Argon2id\"", "\"KdfAlgorithm\": \"Argon2id\"").Replace("\"Argon2id\"", "\"Argon2i \""),
+            cleanJson.Replace("\r\n", "\n"),
+            cleanJson.Replace("\"DisplayName\"", "\"ExtraUnknown\": 1,\r\n  \"DisplayName\""),
+            cleanJson.Replace("\"KdfParallelism\": 4,", "\"KdfParallelism\": 4,\r\n  \"KdfParallelism\": 4,"),
+        };
+
+        foreach (string tampered in tamperStrings)
+        {
+            File.WriteAllBytes(metaPath, Encoding.UTF8.GetBytes(tampered));
+            Assert.Throws<CryptographicException>(() =>
+                VaultManager.UnwrapAndVerifyVaultMetadata(
+                    vm.VaultStoreDirectory, TestHelpers.DefaultPassword, false, null, out _));
+        }
+
+        // Non-canonical base64 padding bit flip in SaltBase64
+        VaultMetadata parsed = VaultCrypto.ParseVaultMetadataStrict(cleanRaw);
+        char lastSalt = parsed.SaltBase64[^2];
+        char badSalt = lastSalt == 'A' ? 'B' : 'A';
+        string flippedSaltJson = cleanJson.Replace(parsed.SaltBase64, parsed.SaltBase64[..^2] + badSalt + "=");
+        File.WriteAllBytes(metaPath, Encoding.UTF8.GetBytes(flippedSaltJson));
+        Assert.Throws<CryptographicException>(() =>
+            VaultManager.UnwrapAndVerifyVaultMetadata(
+                vm.VaultStoreDirectory, TestHelpers.DefaultPassword, false, null, out _));
+
+        // Flip 1 bit in OriginalFolderPath casing (upper/lower unchanged in AAD, caught by full-file MAC)
+        int pathIdx = cleanJson.IndexOf("\"OriginalFolderPath\":", StringComparison.Ordinal);
+        int quoteValStart = cleanJson.IndexOf(':', pathIdx) + 3;
+        byte[] caseFlipped = (byte[])cleanRaw.Clone();
+        // Flip case on last folder segment ASCII letter ('t' -> 'T' in Vault)
+        int vaultWordPos = cleanJson.LastIndexOf("Vault", StringComparison.Ordinal);
+        caseFlipped[vaultWordPos] ^= 0x20;
+        File.WriteAllBytes(metaPath, caseFlipped);
+        Assert.Throws<CryptographicException>(() =>
+            VaultManager.UnwrapAndVerifyVaultMetadata(
+                vm.VaultStoreDirectory, TestHelpers.DefaultPassword, false, null, out _));
+
+        // Flip 1 bit inside MetadataMacBase64
+        byte[] macFlipped = (byte[])cleanRaw.Clone();
+        int macProp = cleanJson.IndexOf("\"MetadataMacBase64\": \"", StringComparison.Ordinal);
+        macFlipped[macProp + 23] ^= 0x01;
+        File.WriteAllBytes(metaPath, macFlipped);
+        Assert.Throws<CryptographicException>(() =>
+            VaultManager.UnwrapAndVerifyVaultMetadata(
+                vm.VaultStoreDirectory, TestHelpers.DefaultPassword, false, null, out _));
+
+        // Intact .bak fallback restores verified copy and notifies user; bad .bak still fails
+        File.WriteAllBytes(bakPath, cleanRaw);
+        var notices = new List<string>();
+        byte[]? recoveredMk = VaultManager.UnwrapAndVerifyVaultMetadata(
+            vm.VaultStoreDirectory, TestHelpers.DefaultPassword, true, notices.Add, out _);
+        Assert.NotNull(recoveredMk);
+        CryptographicOperations.ZeroMemory(recoveredMk!);
+        Assert.Contains(notices, n => n.Contains("vault.meta.bak", StringComparison.OrdinalIgnoreCase));
+
+        // Legacy vault without MetadataMacBase64 upgrades on first unlock and notifies user once
+        string legacyJson = System.Text.RegularExpressions.Regex.Replace(
+            cleanJson, @",\s*""MetadataMacBase64"":\s*""[^""]+""", string.Empty);
+        File.Delete(bakPath);
+        File.WriteAllBytes(metaPath, Encoding.UTF8.GetBytes(legacyJson));
+        notices.Clear();
+        byte[]? legacyMk = VaultManager.UnwrapAndVerifyVaultMetadata(
+            vm.VaultStoreDirectory, TestHelpers.DefaultPassword, true, notices.Add, out VaultMetadata upgraded);
+        Assert.NotNull(legacyMk);
+        CryptographicOperations.ZeroMemory(legacyMk!);
+        Assert.False(string.IsNullOrEmpty(upgraded.MetadataMacBase64));
+        Assert.Contains(notices, n => n.Contains("MAC", StringComparison.OrdinalIgnoreCase));
     }
 
     private static void CopyDirectory(string sourceDir, string destDir)
