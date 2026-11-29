@@ -5,11 +5,14 @@ namespace FolderVault.Services;
 
 /// <summary>
 /// Writes sanitized crash and unexpected-error diagnostics to %LOCALAPPDATA%\FolderVault\logs.
-/// Never writes passwords, cryptographic keys, raw byte buffers, or user file contents.
+/// Never writes passwords, cryptographic keys, raw byte buffers, file paths, or user file names/contents.
 /// </summary>
 public static class SafeExceptionLogger
 {
     private static readonly object WriteLock = new();
+    private static readonly object SensitiveRootsLock = new();
+    private static readonly HashSet<string> SensitiveRoots = new(StringComparer.OrdinalIgnoreCase);
+
     private const long MaxDailyLogBytes = 5 * 1024 * 1024;
     private const int MaxMessageLength = 1024;
     private const int MaxInnerDepth = 6;
@@ -18,11 +21,43 @@ public static class SafeExceptionLogger
         @"(?i)\b(password|passphrase|pwd|master[\s_-]*key|manifest[\s_-]*key|file[\s_-]*key|header[\s_-]*mac[\s_-]*key|content[\s_-]*root[\s_-]*key|recovery[\s_-]*key|secret|bearer)\b(\s*[:=]\s*)(""[^""]*""|'[^']*'|[^\s,;]+)",
         RegexOptions.Compiled);
 
+    private static readonly Regex QuotedWindowsOrUncOrVirtualPathPattern = new(
+        @"(?<quote>[""'])(?:(?:\\\\\?\\UNC\\|\\\\\?\\)?(?:[A-Za-z]:[\\/]|\\\\)[^""'\r\n]+|\\[^""'\s\\\r\n][^""'\r\n]*)(?<=\S)\k<quote>",
+        RegexOptions.Compiled);
+
+    private static readonly Regex UnquotedDriveOrUncPathPattern = new(
+        @"(?:\\\\\?\\UNC\\|\\\\\?\\)?(?:[A-Za-z]:[\\/]|\\\\[^\s\\/:*?""'<>|\r\n]+)[^\s""'\r\n,;()\[\]{}<>|*?]*",
+        RegexOptions.Compiled);
+
+    private static readonly Regex UnquotedRelativeVaultPathPattern = new(
+        @"(?<![A-Za-z0-9_:])\\[^\s\\/:*?""'<>|\r\n]+(?:[\\/][^\s\\/:*?""'<>|\r\n]+)+",
+        RegexOptions.Compiled);
+
     public static string DefaultLogsDirectory =>
         Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "FolderVault",
             "logs");
+
+    public static void RegisterSensitiveRoot(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+        string normalized = path.Trim().TrimEnd('\\', '/');
+        if (normalized.Length < 2)
+            return;
+        lock (SensitiveRootsLock)
+            SensitiveRoots.Add(normalized);
+    }
+
+    public static void UnregisterSensitiveRoot(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+        string normalized = path.Trim().TrimEnd('\\', '/');
+        lock (SensitiveRootsLock)
+            SensitiveRoots.Remove(normalized);
+    }
 
     public static string? Log(string source, Exception exception, string? logsDirectory = null)
     {
@@ -56,6 +91,24 @@ public static class SafeExceptionLogger
             return "(no message)";
 
         string scrubbed = SecretKeyValuePattern.Replace(message, "$1$2[REDACTED]");
+
+        string[] rootsSnapshot;
+        lock (SensitiveRootsLock)
+            rootsSnapshot = SensitiveRoots.OrderByDescending(r => r.Length).ToArray();
+
+        foreach (string root in rootsSnapshot)
+        {
+            if (scrubbed.Contains(root, StringComparison.OrdinalIgnoreCase))
+            {
+                string rootPattern = Regex.Escape(root) + @"(?:[\\/][^""'\r\n]*)?";
+                scrubbed = Regex.Replace(scrubbed, rootPattern, "[PATH]", RegexOptions.IgnoreCase);
+            }
+        }
+
+        scrubbed = QuotedWindowsOrUncOrVirtualPathPattern.Replace(scrubbed, m => $"{m.Groups["quote"].Value}[PATH]{m.Groups["quote"].Value}");
+        scrubbed = UnquotedDriveOrUncPathPattern.Replace(scrubbed, "[PATH]");
+        scrubbed = UnquotedRelativeVaultPathPattern.Replace(scrubbed, "[PATH]");
+
         if (scrubbed.Length > MaxMessageLength)
             scrubbed = scrubbed[..MaxMessageLength] + "...";
         return scrubbed;

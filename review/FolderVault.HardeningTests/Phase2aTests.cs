@@ -226,6 +226,41 @@ public sealed class Phase2aTests : IDisposable
     }
 
     [Fact]
+    public void Phase2a_2A12_SafeExceptionLogger_RedactsDriveUncAndUnicodePaths()
+    {
+        string logDir = Path.Combine(_sandbox, "PathScrubLogs");
+        string mountRoot = Path.Combine(_sandbox, "SecretMount");
+        SafeExceptionLogger.RegisterSensitiveRoot(mountRoot);
+        try
+        {
+            string unicodeName = "गोपनीय_दस्तावेज़_🔑.pdf";
+            string drivePath = $@"X:\Private Folder\TaxReturns\2026\{unicodeName}";
+            string uncPath = $@"\\fileserver\confidential\share\Payroll\{unicodeName}";
+            string mountUnquoted = Path.Combine(mountRoot, "SubDir", "budget_q4.xlsx");
+
+            var ex = new FileNotFoundException(
+                $"Could not open '{drivePath}', fallback '{uncPath}', or mount entry {mountUnquoted}.");
+
+            string? logPath = SafeExceptionLogger.Log("Phase2aPathTest", ex, logDir);
+            Assert.NotNull(logPath);
+            string logged = File.ReadAllText(logPath!);
+
+            Assert.DoesNotContain("Private Folder", logged);
+            Assert.DoesNotContain("TaxReturns", logged);
+            Assert.DoesNotContain("fileserver", logged);
+            Assert.DoesNotContain("confidential", logged);
+            Assert.DoesNotContain("Payroll", logged);
+            Assert.DoesNotContain("गोपनीय_दस्तावेज़", logged);
+            Assert.DoesNotContain("budget_q4", logged);
+            Assert.Contains("[PATH]", logged);
+        }
+        finally
+        {
+            SafeExceptionLogger.UnregisterSensitiveRoot(mountRoot);
+        }
+    }
+
+    [Fact]
     public async Task Phase2a_2A14_VaultMetadata_RejectsAnyBitFlipStrictJsonAndUpgradesLegacyOnce()
     {
         Assert.True(VaultMountManager.IsWinFspInstalled(out _), "WinFsp is not installed.");

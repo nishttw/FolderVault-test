@@ -66,6 +66,7 @@ public sealed class VaultManager : IDisposable
         _transactionsRoot = Path.Combine(_appDataRoot, "Transactions");
         _recoveryQuarantineRoot = Path.Combine(_appDataRoot, "RecoveryQuarantine");
         _settingsPath = Path.Combine(_appDataRoot, "settings.json");
+        SafeExceptionLogger.RegisterSensitiveRoot(_vaultsRoot);
 
         var searchRoots = new List<string>();
         if (additionalRecoverySearchRoots != null)
@@ -1164,6 +1165,8 @@ public sealed class VaultManager : IDisposable
                     stubRemoved = true;
                 }
 
+                SafeExceptionLogger.RegisterSensitiveRoot(vm.OriginalFolderPath);
+                SafeExceptionLogger.RegisterSensitiveRoot(vm.VaultStoreDirectory);
                 _mountManager.MountVault(
                     vm.VaultId,
                     vm.DisplayName,
