@@ -325,14 +325,19 @@ public sealed class Phase2aTests : IDisposable
                     vm.VaultStoreDirectory, TestHelpers.DefaultPassword, false, null, out _));
         }
 
-        // Non-canonical base64 padding bit flip in SaltBase64 (flip unused trailing padding bit 0 -> non-zero)
+        // Non-canonical base64 padding bit flip in SaltBase64 (flip unused trailing padding bit 0 -> non-zero).
+        // Replace via JSON property regex because System.Text.Json escapes '+' as '\u002B' on disk.
         VaultMetadata parsed = VaultCrypto.ParseVaultMetadataStrict(cleanRaw);
         char lastSalt = parsed.SaltBase64[^2];
         const string b64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         int lastSaltIdx = b64Alphabet.IndexOf(lastSalt);
         Assert.True(lastSaltIdx >= 0);
         char badSalt = b64Alphabet[lastSaltIdx ^ 1];
-        string flippedSaltJson = cleanJson.Replace(parsed.SaltBase64, parsed.SaltBase64[..^2] + badSalt + "=");
+        string flippedSaltJson = System.Text.RegularExpressions.Regex.Replace(
+            cleanJson,
+            "(\"SaltBase64\":\\s*\")([^\"]+)(\")",
+            mSalt => mSalt.Groups[1].Value + parsed.SaltBase64[..^2] + badSalt + "=" + mSalt.Groups[3].Value);
+        Assert.NotEqual(cleanJson, flippedSaltJson);
         File.WriteAllBytes(metaPath, Encoding.UTF8.GetBytes(flippedSaltJson));
         Assert.Throws<CryptographicException>(() =>
             VaultManager.UnwrapAndVerifyVaultMetadata(
@@ -874,6 +879,206 @@ public sealed class Phase2aTests : IDisposable
         finally
         {
             CryptographicOperations.ZeroMemory(manifestKey);
+        }
+    }
+
+    [Fact]
+    public async Task Phase2a_2A25_Diagnostic_T5Case0And2A14BitFlips_LogExactBytesAndBranches()
+    {
+        Assert.True(VaultMountManager.IsWinFspInstalled(out _), "WinFsp is not installed.");
+
+        // Part A: Exact T5 case 0 reproduction (seed 20261128, SettingsCommitted template -> copied work dir, delete .bak, BitFlip)
+        string rootA = Path.Combine(_sandbox, "DiagT5_TemplateA");
+        string appDataA = Path.Combine(rootA, "AppData");
+        string folderA = Path.Combine(rootA, "DocsA");
+        Directory.CreateDirectory(appDataA);
+        Directory.CreateDirectory(folderA);
+
+        var rng = new Random(20261128);
+        byte[] payloadA = new byte[150_000];
+        rng.NextBytes(payloadA);
+        File.WriteAllBytes(Path.Combine(folderA, "secret.bin"), payloadA);
+
+        using (var mA = TestHelpers.NewManager(appDataA, rootA))
+        {
+            await Assert.ThrowsAsync<SimulatedPowerLossException>(() =>
+                mA.ProtectFolderAsync(folderA, TestHelpers.DefaultPassword,
+                    simulatePowerLossAfterPhase: ProtectionTransactionPhase.SettingsCommitted));
+        }
+
+        string stagedA = Directory.GetDirectories(rootA, "DocsA.fv_pending_delete_*").Single();
+        string vaultIdA = stagedA.Split(".fv_pending_delete_").Last();
+        string storeA = Path.Combine(appDataA, "Vaults", vaultIdA);
+        var metaA = VaultManager.LoadVaultMetadataWithRecovery(storeA);
+        byte[] mkA = VaultCrypto.TryUnwrapMasterKey(TestHelpers.DefaultPassword, metaA)!;
+        Assert.NotNull(mkA);
+        byte[] manifestKeyA = VaultCrypto.DeriveManifestKey(mkA, vaultIdA);
+        VaultManager.SaveVaultMetadataAtomic(storeA, metaA, syncBackupToNewCommitted: true);
+        var manifestA = VaultCrypto.LoadEncryptedManifest(Path.Combine(storeA, "manifest.enc"), manifestKeyA, vaultIdA);
+        VaultCrypto.SaveEncryptedManifest(Path.Combine(storeA, "manifest.enc"), manifestA, manifestKeyA, vaultIdA);
+
+        // Consume same Vault B random bytes as T5 before Mutate step so BitFlip RNG state matches T5 case 0
+        byte[] discardB = new byte[150_000];
+        rng.NextBytes(discardB);
+
+        string templateMetaPath = Path.Combine(storeA, "vault.meta");
+        byte[] templateMetaBytes = File.ReadAllBytes(templateMetaPath);
+        string templateJson = Encoding.UTF8.GetString(templateMetaBytes);
+        var templateParsed = VaultCrypto.ParseVaultMetadataStrict(templateMetaBytes);
+        bool hasMacField = templateJson.Contains("\"MetadataMacBase64\"", StringComparison.Ordinal);
+
+        string work = Path.Combine(_sandbox, "DiagT5_Work");
+        CopyDirectory(rootA, work);
+        string workStore = Path.Combine(work, "AppData", "Vaults", vaultIdA);
+        string workPrimary = Path.Combine(workStore, "vault.meta");
+        string workBackup = Path.Combine(workStore, "vault.meta.bak");
+        File.Delete(workBackup);
+
+        byte[] orig = File.ReadAllBytes(workPrimary);
+        byte[] mutated = (byte[])orig.Clone();
+        int flips = rng.Next(1, 5);
+        var flipDescriptions = new List<string>(flips);
+        for (int f = 0; f < flips; f++)
+        {
+            int pos = rng.Next(0, mutated.Length);
+            byte before = mutated[pos];
+            byte mask = (byte)(1 << rng.Next(0, 8));
+            mutated[pos] ^= mask;
+            string field = DescribeJsonFieldAtOffset(orig, pos);
+            flipDescriptions.Add($"offset={pos}(0x{before:X2}->0x{mutated[pos]:X2}, field={field})");
+        }
+        File.WriteAllBytes(workPrimary, mutated);
+
+        string cryptoBranch = ProbeMetadataBranch(mutated, workStore);
+        ReviewReport.Line(_out,
+            $"2A-25 T5-case0 template: FormatVersion={templateParsed.FormatVersion}, HasMetadataMac={hasMacField}, Len={orig.Length}; " +
+            $"flips={flips} [{string.Join("; ", flipDescriptions)}]; DirectProbe={cryptoBranch}");
+
+        using (var mWork = TestHelpers.NewManager(Path.Combine(work, "AppData"), work))
+        {
+            var pending = Assert.Single(mWork.PendingRecoveries);
+            bool dirMatchesWork = string.Equals(
+                Path.GetFullPath(pending.VaultStoreDir.TrimEnd('\\')),
+                Path.GetFullPath(workStore.TrimEnd('\\')),
+                StringComparison.OrdinalIgnoreCase);
+            ReviewReport.Line(_out,
+                $"2A-25 T5-case0 recovery paths: PendingVaultStoreMatchesWork={dirMatchesWork}, " +
+                $"PendingVaultStore='{pending.VaultStoreDir}', WorkStore='{workStore}'");
+            Assert.True(dirMatchesWork, "PendingPostCommitVerification must resolve to the active AppData VaultStoreDir, not a stale copied path.");
+
+            bool ok = false;
+            Exception? recEx = await Record.ExceptionAsync(async () =>
+                ok = await mWork.CompletePendingPostCommitRecoveryAsync(pending, TestHelpers.DefaultPassword));
+            Assert.True(recEx != null || !ok, $"Expected BitFlip metadata recovery rejection, got ok={ok}.");
+        }
+
+        CryptographicOperations.ZeroMemory(mkA);
+        CryptographicOperations.ZeroMemory(manifestKeyA);
+
+        // Part B: 2A-14 subcase branch probe + System.Text.Json '+' escaping check on SaltBase64
+        string subB = Path.Combine(_sandbox, "Diag2A14");
+        string subAppData = Path.Combine(subB, "AppData");
+        string subVault = Path.Combine(subB, "Vault");
+        Directory.CreateDirectory(subAppData);
+        Directory.CreateDirectory(subVault);
+        using var mB = TestHelpers.NewManager(subAppData, subB);
+        var vmB = await mB.ProtectFolderAsync(subVault, TestHelpers.DefaultPassword);
+        string metaPathB = Path.Combine(vmB.VaultStoreDirectory, "vault.meta");
+        string bakPathB = Path.Combine(vmB.VaultStoreDirectory, "vault.meta.bak");
+        byte[] cleanB = File.ReadAllBytes(metaPathB);
+        string cleanJsonB = Encoding.UTF8.GetString(cleanB);
+        File.Delete(bakPathB);
+
+        VaultMetadata parsedB = VaultCrypto.ParseVaultMetadataStrict(cleanB);
+        bool saltContainsPlus = parsedB.SaltBase64.Contains('+', StringComparison.Ordinal);
+        bool saltMatchNaiveReplace = cleanJsonB.Contains(parsedB.SaltBase64, StringComparison.Ordinal);
+
+        const string b64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        char badSaltB = b64Alphabet[b64Alphabet.IndexOf(parsedB.SaltBase64[^2]) ^ 1];
+        string flippedSaltNaive = cleanJsonB.Replace(parsedB.SaltBase64, parsedB.SaltBase64[..^2] + badSaltB + "=");
+        string flippedSaltRegex = System.Text.RegularExpressions.Regex.Replace(
+            cleanJsonB,
+            "(\"SaltBase64\":\\s*\")([^\"]+)(\")",
+            mSalt => mSalt.Groups[1].Value + parsedB.SaltBase64[..^2] + badSaltB + "=" + mSalt.Groups[3].Value);
+
+        string branchNaive = ProbeMetadataBranch(Encoding.UTF8.GetBytes(flippedSaltNaive), vmB.VaultStoreDirectory);
+        string branchRegex = ProbeMetadataBranch(Encoding.UTF8.GetBytes(flippedSaltRegex), vmB.VaultStoreDirectory);
+
+        int pathIdxB = cleanJsonB.IndexOf("\"OriginalFolderPath\":", StringComparison.Ordinal);
+        int pathLineEndB = cleanJsonB.IndexOf('\n', pathIdxB);
+        int vaultWordPosB = cleanJsonB.LastIndexOf("Vault", pathLineEndB, pathLineEndB - pathIdxB, StringComparison.Ordinal);
+        byte[] caseFlippedB = (byte[])cleanB.Clone();
+        caseFlippedB[vaultWordPosB] ^= 0x20;
+        string branchCasePath = ProbeMetadataBranch(caseFlippedB, vmB.VaultStoreDirectory);
+
+        int macPropB = cleanJsonB.IndexOf("\"MetadataMacBase64\": \"", StringComparison.Ordinal);
+        byte[] macFlippedB = (byte[])cleanB.Clone();
+        macFlippedB[macPropB + 23] ^= 0x01;
+        string branchMacFlip = ProbeMetadataBranch(macFlippedB, vmB.VaultStoreDirectory);
+
+        int createdIdxB = cleanJsonB.IndexOf("\"CreatedUtc\": \"", StringComparison.Ordinal);
+        byte[] tsFlippedB = (byte[])cleanB.Clone();
+        tsFlippedB[createdIdxB + 20] ^= 0x01;
+        string branchCreatedFlip = ProbeMetadataBranch(tsFlippedB, vmB.VaultStoreDirectory);
+
+        ReviewReport.Line(_out,
+            $"2A-25 2A-14 probes: SaltHasPlus={saltContainsPlus}, NaiveReplaceMatched={saltMatchNaiveReplace}, " +
+            $"SaltNaiveBranch={branchNaive}, SaltRegexBranch={branchRegex}, PathCaseFlipBranch={branchCasePath}, " +
+            $"MacFlipBranch={branchMacFlip}, CreatedUtcFlipBranch={branchCreatedFlip}");
+
+        Assert.StartsWith("Exception:CryptographicException", branchRegex);
+        Assert.StartsWith("Exception:CryptographicException", branchCasePath);
+        Assert.StartsWith("Exception:CryptographicException", branchMacFlip);
+        Assert.StartsWith("Exception:CryptographicException", branchCreatedFlip);
+    }
+
+    private static string DescribeJsonFieldAtOffset(byte[] rawBytes, int offset)
+    {
+        string text = Encoding.UTF8.GetString(rawBytes);
+        int safePos = Math.Clamp(offset, 0, Math.Max(0, text.Length - 1));
+        int lineStart = text.LastIndexOf('\n', safePos);
+        int lineEnd = text.IndexOf('\n', safePos);
+        if (lineStart < 0) lineStart = 0; else lineStart++;
+        if (lineEnd < 0) lineEnd = text.Length;
+        string line = text[lineStart..lineEnd].Trim();
+        int colon = line.IndexOf(':');
+        return colon > 0 ? line[..colon].Trim().Trim('"') : (string.IsNullOrEmpty(line) ? "(whitespace)" : line);
+    }
+
+    private static string ProbeMetadataBranch(byte[] candidateBytes, string storeDir)
+    {
+        string metaPath = Path.Combine(storeDir, "vault.meta");
+        byte[] saved = File.ReadAllBytes(metaPath);
+        try
+        {
+            byte[]? rawMk = VaultCrypto.TryUnwrapAndAuthenticateMetadata(
+                TestHelpers.DefaultPassword, candidateBytes, out VaultMetadata parsedMeta, out bool needsLegacy);
+            if (rawMk == null)
+                return $"Direct:Null(FV={parsedMeta.FormatVersion})";
+            CryptographicOperations.ZeroMemory(rawMk);
+
+            File.WriteAllBytes(metaPath, candidateBytes);
+            try
+            {
+                byte[]? verified = VaultManager.UnwrapAndVerifyVaultMetadata(
+                    storeDir, TestHelpers.DefaultPassword, false, null, out _);
+                if (verified == null)
+                    return "Unwrap:Null";
+                CryptographicOperations.ZeroMemory(verified);
+                return needsLegacy ? "Unwrap:LegacyOk" : "Unwrap:MacOk";
+            }
+            catch (Exception ex)
+            {
+                return $"Unwrap:{ex.GetType().Name}({ex.Message})";
+            }
+        }
+        catch (Exception ex)
+        {
+            return $"Exception:{ex.GetType().Name}({ex.Message})";
+        }
+        finally
+        {
+            File.WriteAllBytes(metaPath, saved);
         }
     }
 

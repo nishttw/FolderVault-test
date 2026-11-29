@@ -646,6 +646,34 @@ public sealed class VaultManager : IDisposable
 
     private void RecoverProtectionTransaction(ProtectionTransactionRecord txn, string txnFile)
     {
+        string effectiveVaultStoreDir = txn.VaultStoreDir;
+        string effectiveStagedPath = txn.StagedDeletePath;
+        string effectiveOriginalPath = txn.OriginalFolderPath;
+        string effectiveStubPath = txn.StubPath;
+
+        if (!string.IsNullOrWhiteSpace(txn.VaultId))
+        {
+            string localVaultStoreDir = GetVaultStoreDir(txn.VaultId);
+            if (Directory.Exists(localVaultStoreDir) &&
+                (string.IsNullOrWhiteSpace(effectiveVaultStoreDir) ||
+                 !Path.GetFullPath(effectiveVaultStoreDir.TrimEnd('\\'))
+                     .Equals(Path.GetFullPath(localVaultStoreDir.TrimEnd('\\')), StringComparison.OrdinalIgnoreCase)))
+            {
+                effectiveVaultStoreDir = localVaultStoreDir;
+                string relocatedStaged = FindMatchingStagedDirectory(txn.VaultId, originalPath: string.Empty);
+                if (!string.IsNullOrEmpty(relocatedStaged))
+                {
+                    effectiveStagedPath = relocatedStaged;
+                    int marker = relocatedStaged.IndexOf(".fv_pending_delete_", StringComparison.OrdinalIgnoreCase);
+                    if (marker > 0)
+                    {
+                        effectiveOriginalPath = relocatedStaged[..marker];
+                        effectiveStubPath = GetStubPath(effectiveOriginalPath);
+                    }
+                }
+            }
+        }
+
         switch (txn.Phase)
         {
             case ProtectionTransactionPhase.Completed:
@@ -657,22 +685,26 @@ public sealed class VaultManager : IDisposable
             case ProtectionTransactionPhase.RenamedToStage:
             case ProtectionTransactionPhase.LauncherWritten:
                 // Safe non-destructive rollback: restore staged folder -> OriginalFolderPath, preserve encrypted artifacts
-                try { if (File.Exists(txn.StubPath)) File.Delete(txn.StubPath); } catch { }
+                try { if (!string.IsNullOrWhiteSpace(effectiveStubPath) && File.Exists(effectiveStubPath)) File.Delete(effectiveStubPath); } catch { }
 
-                if (Directory.Exists(txn.StagedDeletePath) && !Directory.Exists(txn.OriginalFolderPath))
-                    Directory.Move(txn.StagedDeletePath, txn.OriginalFolderPath);
+                if (!string.IsNullOrWhiteSpace(effectiveStagedPath) &&
+                    Directory.Exists(effectiveStagedPath) &&
+                    !Directory.Exists(effectiveOriginalPath))
+                {
+                    Directory.Move(effectiveStagedPath, effectiveOriginalPath);
+                }
 
                 if (Settings.RegisteredVaultIds.RemoveAll(id => id.Equals(txn.VaultId, StringComparison.OrdinalIgnoreCase)) > 0)
                     SaveSettings();
 
-                QuarantineVaultStore(txn.VaultStoreDir, $"recovered_precommit_{txn.Phase}_{txn.VaultId}");
+                QuarantineVaultStore(effectiveVaultStoreDir, $"recovered_precommit_{txn.Phase}_{txn.VaultId}");
                 try { File.Delete(txnFile); } catch { }
                 break;
 
             case ProtectionTransactionPhase.SettingsCommitted:
                 // v2.4 Issue #1: NEVER delete StagedDeletePath automatically during startup!
                 // Full cryptographic verification requires the user's password.
-                if (!Directory.Exists(txn.StagedDeletePath))
+                if (string.IsNullOrWhiteSpace(effectiveStagedPath) || !Directory.Exists(effectiveStagedPath))
                 {
                     // Staged plaintext is already gone; simply clean up completed journal
                     try { File.Delete(txnFile); } catch { }
@@ -684,15 +716,15 @@ public sealed class VaultManager : IDisposable
                     Kind = PendingRecoveryKind.PendingPostCommitVerification,
                     VaultId = txn.VaultId,
                     DisplayName = txn.DisplayName,
-                    OriginalFolderPath = txn.OriginalFolderPath,
-                    StagedDeletePath = txn.StagedDeletePath,
-                    StubPath = txn.StubPath,
-                    VaultStoreDir = txn.VaultStoreDir,
+                    OriginalFolderPath = effectiveOriginalPath,
+                    StagedDeletePath = effectiveStagedPath,
+                    StubPath = effectiveStubPath,
+                    VaultStoreDir = effectiveVaultStoreDir,
                     TransactionFilePath = txnFile,
-                    OriginalFolderExists = Directory.Exists(txn.OriginalFolderPath),
-                    StagedDeleteExists = Directory.Exists(txn.StagedDeletePath),
-                    LauncherExists = File.Exists(txn.StubPath),
-                    VaultStoreExists = Directory.Exists(txn.VaultStoreDir),
+                    OriginalFolderExists = SafeDirectoryExists(effectiveOriginalPath),
+                    StagedDeleteExists = SafeDirectoryExists(effectiveStagedPath),
+                    LauncherExists = SafeFileExists(effectiveStubPath),
+                    VaultStoreExists = SafeDirectoryExists(effectiveVaultStoreDir),
                     WarningMessage =
                         $"Protection of '{txn.DisplayName}' was interrupted after committing settings. " +
                         "The staged original plaintext folder has been preserved safely. Enter your password to run full " +
