@@ -201,6 +201,28 @@ public sealed class Phase2aTests : IDisposable
         }
     }
 
+    [Fact]
+    public void Phase2a_2A4_SafeExceptionLogger_WritesSanitizedLogWithoutSecrets()
+    {
+        string logDir = Path.Combine(_sandbox, "Logs");
+        var ex = new InvalidOperationException(
+            "Mount failed with password=SuperSecretPassword123! masterKey=DeadBeefKey456 and secret='TopSecretToken'");
+
+        string? logPath = SafeExceptionLogger.Log("Phase2aTest", ex, logDir);
+        Assert.NotNull(logPath);
+        Assert.True(File.Exists(logPath));
+
+        string logged = File.ReadAllText(logPath!);
+        Assert.Contains("InvalidOperationException", logged);
+        Assert.Contains("Phase2aTest", logged);
+        Assert.DoesNotContain("SuperSecretPassword123!", logged);
+        Assert.DoesNotContain("DeadBeefKey456", logged);
+        Assert.DoesNotContain("TopSecretToken", logged);
+
+        string userMsg = SafeExceptionLogger.BuildUserErrorMessage("Unexpected failure.", logDir);
+        Assert.Contains(logDir, userMsg);
+    }
+
     private static void CopyDirectory(string sourceDir, string destDir)
     {
         Directory.CreateDirectory(destDir);

@@ -162,7 +162,15 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             if (_disposed) return;
             if (_manifestDirty || _pendingGcwalBlobs.Count > 0)
             {
-                try { FlushGroupCommitLocked(); } catch { }
+                try
+                {
+                    FlushGroupCommitLocked();
+                }
+                catch (Exception ex)
+                {
+                    LogInfo($"Group commit flush failed ({ex.GetType().Name}): {ex.Message}");
+                    FolderVault.Services.SafeExceptionLogger.Log("EncryptedVaultFileSystem.OnGroupCommitTick", ex);
+                }
             }
         }
     }

@@ -38,11 +38,18 @@ public sealed class InactivityMonitor : IDisposable
 
     private void Tick(object? state)
     {
-        int timeoutMinutes = _getTimeoutMinutes();
-        if (timeoutMinutes <= 0)
-            return;
+        try
+        {
+            int timeoutMinutes = _getTimeoutMinutes();
+            if (timeoutMinutes <= 0)
+                return;
 
-        _onIdleCheck(GetSystemIdleTime());
+            _onIdleCheck(GetSystemIdleTime());
+        }
+        catch (Exception ex)
+        {
+            SafeExceptionLogger.Log("InactivityMonitor.Tick", ex);
+        }
     }
 
     public void Dispose() => _timer.Dispose();

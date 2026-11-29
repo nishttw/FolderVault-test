@@ -79,8 +79,9 @@ public sealed class SingleInstanceIpc : IDisposable
             {
                 break;
             }
-            catch
+            catch (Exception ex)
             {
+                SafeExceptionLogger.Log("SingleInstanceIpc.ListenLoop", ex);
                 await Task.Delay(250, ct).ConfigureAwait(false);
             }
         }

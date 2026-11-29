@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Windows;
+using System.Windows.Threading;
 using FolderVault.Crypto;
 using FolderVault.Services;
 using FolderVault.UI;
@@ -12,9 +13,14 @@ public partial class App : System.Windows.Application
     private SingleInstanceIpc? _ipc;
     private VaultManager? _vaultManager;
     private MainWindow? _mainWindow;
+    private int _isShowingErrorDialog;
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+
         base.OnStartup(e);
         MemoryHardening.SuppressProcessCrashDumps();
 
@@ -36,7 +42,15 @@ public partial class App : System.Windows.Application
         string? exePath = Process.GetCurrentProcess().MainModule?.FileName;
         if (!string.IsNullOrEmpty(exePath))
         {
-            try { ShellIntegration.RegisterFileAssociation(exePath); } catch { }
+            try
+            {
+                ShellIntegration.RegisterFileAssociation(exePath);
+            }
+            catch (Exception ex)
+            {
+                SafeExceptionLogger.Log("App.RegisterFileAssociation", ex);
+                ShowPlainErrorMessage("FolderVault could not register the .fvault file association.");
+            }
         }
 
         _vaultManager = new VaultManager();
@@ -70,10 +84,60 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        try { _vaultManager?.Dispose(); } catch { }
-        try { _ipc?.Dispose(); } catch { }
+        TaskScheduler.UnobservedTaskException -= OnUnobservedTaskException;
+        DispatcherUnhandledException -= OnDispatcherUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException -= OnDomainUnhandledException;
+
+        try { _vaultManager?.Dispose(); } catch (Exception ex) { SafeExceptionLogger.Log("App.OnExit.VaultManagerDispose", ex); }
+        try { _ipc?.Dispose(); } catch (Exception ex) { SafeExceptionLogger.Log("App.OnExit.IpcDispose", ex); }
         try { _singleInstanceMutex?.ReleaseMutex(); _singleInstanceMutex?.Dispose(); } catch { }
         base.OnExit(e);
+    }
+
+    private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        SafeExceptionLogger.Log("App.DispatcherUnhandledException", e.Exception);
+        ShowPlainErrorMessage($"An unexpected UI error occurred ({e.Exception.GetType().Name}).");
+        e.Handled = true;
+    }
+
+    private void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        Exception ex = e.ExceptionObject as Exception
+            ?? new Exception($"Non-exception unhandled object: {e.ExceptionObject?.GetType().Name ?? "null"}");
+        SafeExceptionLogger.Log($"App.DomainUnhandledException(Terminating={e.IsTerminating})", ex);
+        ShowPlainErrorMessage($"An unexpected application error occurred ({ex.GetType().Name}).");
+    }
+
+    private void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
+    {
+        SafeExceptionLogger.Log("App.UnobservedTaskException", e.Exception);
+        e.SetObserved();
+        Dispatcher.BeginInvoke(() =>
+            ShowPlainErrorMessage($"An unexpected background task error occurred ({e.Exception.GetType().Name})."));
+    }
+
+    private void ShowPlainErrorMessage(string summary)
+    {
+        if (!Environment.UserInteractive)
+            return;
+        if (Interlocked.Exchange(ref _isShowingErrorDialog, 1) != 0)
+            return;
+        try
+        {
+            System.Windows.MessageBox.Show(
+                SafeExceptionLogger.BuildUserErrorMessage(summary),
+                "FolderVault Error",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+        }
+        catch
+        {
+        }
+        finally
+        {
+            Volatile.Write(ref _isShowingErrorDialog, 0);
+        }
     }
 
     private static string? ParseUnlockArg(string[] args)
