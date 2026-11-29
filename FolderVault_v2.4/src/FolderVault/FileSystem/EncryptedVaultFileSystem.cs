@@ -18,10 +18,6 @@ namespace FolderVault.FileSystem;
 /// </summary>
 public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
 {
-    private const uint FILE_DIRECTORY_FILE = 0x00000001;
-    private const uint FILE_NON_DIRECTORY_FILE = 0x00000040;
-    private const uint FILE_DELETE_ON_CLOSE = 0x00001000;
-
     private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
     private const uint FILE_ATTRIBUTE_ARCHIVE = 0x00000020;
     private const uint FILE_ATTRIBUTE_NOT_CONTENT_INDEXED = 0x00002000;
