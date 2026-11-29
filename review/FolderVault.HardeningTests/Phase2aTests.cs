@@ -610,6 +610,37 @@ public sealed class Phase2aTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task Phase2a_2A16_RenameIntoSelfOrSubfolder_ReturnsStatusInvalidParameter()
+    {
+        using var m = TestHelpers.NewManager(_appData, _sandbox);
+        var vm = await m.ProtectFolderAsync(_vaultFolder, TestHelpers.DefaultPassword);
+        byte[] mk = VaultManager.UnwrapAndVerifyVaultMetadata(vm.VaultStoreDirectory, TestHelpers.DefaultPassword, false, null, out _)!;
+        try
+        {
+            using var fs = new EncryptedVaultFileSystem(vm.VaultId, vm.DisplayName, vm.VaultStoreDirectory, mk);
+            Assert.Equal(0, fs.Create("\\Parent", EncryptedVaultFileSystem.FILE_DIRECTORY_FILE, 0, 0, null!, 0, out _, out var parentDesc, out _, out _));
+            fs.Cleanup(parentDesc, parentDesc, "\\Parent", 0);
+            fs.Close(parentDesc, parentDesc);
+
+            Assert.Equal(0, fs.Create("\\Parent\\Sub", EncryptedVaultFileSystem.FILE_DIRECTORY_FILE, 0, 0, null!, 0, out _, out var subDesc, out _, out _));
+            fs.Cleanup(subDesc, subDesc, "\\Parent\\Sub", 0);
+            fs.Close(subDesc, subDesc);
+
+            // Moving a folder onto itself or inside its own subtree must fail with STATUS_INVALID_PARAMETER.
+            Assert.Equal(EncryptedVaultFileSystem.STATUS_INVALID_PARAMETER, fs.Rename(null!, null!, "\\Parent", "\\Parent", false));
+            Assert.Equal(EncryptedVaultFileSystem.STATUS_INVALID_PARAMETER, fs.Rename(null!, null!, "\\Parent", "\\Parent\\Sub\\Nested", false));
+            Assert.Equal(EncryptedVaultFileSystem.STATUS_INVALID_PARAMETER, fs.Rename(null!, null!, "\\Parent", "\\Parent\\DirectChild", false));
+
+            // Case-only rename must remain allowed.
+            Assert.Equal(EncryptedVaultFileSystem.STATUS_SUCCESS, fs.Rename(null!, null!, "\\Parent", "\\PARENT", false));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(mk);
+        }
+    }
+
     private static void CopyDirectory(string sourceDir, string destDir)
     {
         Directory.CreateDirectory(destDir);

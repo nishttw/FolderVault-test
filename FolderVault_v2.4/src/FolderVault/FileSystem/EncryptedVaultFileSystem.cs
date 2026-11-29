@@ -1221,6 +1221,12 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             if (!_manifest.Entries.TryGetValue(oldNorm, out var entry))
                 return STATUS_OBJECT_NAME_NOT_FOUND;
 
+            if (newNorm.Equals(oldNorm, StringComparison.Ordinal) ||
+                (entry.IsDirectory && newNorm.StartsWith(oldNorm + "\\", StringComparison.OrdinalIgnoreCase)))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
             string newParent = GetParentPath(newNorm);
             if (!_manifest.Entries.TryGetValue(newParent, out var parentEntry) || !parentEntry.IsDirectory)
                 return STATUS_OBJECT_PATH_NOT_FOUND;
