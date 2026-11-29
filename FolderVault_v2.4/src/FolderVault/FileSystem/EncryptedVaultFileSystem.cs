@@ -199,8 +199,22 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
     {
         if (!entry.IsDirectory && _pendingNewUnclosedBlobs.Contains(entry.BlobId))
             return;
-        _pendingManifestUpserts[entry.VirtualPath] = entry;
+        _pendingManifestUpserts[entry.VirtualPath] = CloneEntry(entry);
     }
+
+    private static VaultEntry CloneEntry(VaultEntry e) => new()
+    {
+        VirtualPath = e.VirtualPath,
+        IsDirectory = e.IsDirectory,
+        BlobId = e.BlobId,
+        FileIndex = e.FileIndex,
+        PlaintextSize = e.PlaintextSize,
+        FileAttributes = e.FileAttributes,
+        CreationTimeUtcFileTime = e.CreationTimeUtcFileTime,
+        LastAccessTimeUtcFileTime = e.LastAccessTimeUtcFileTime,
+        LastWriteTimeUtcFileTime = e.LastWriteTimeUtcFileTime,
+        ChangeTimeUtcFileTime = e.ChangeTimeUtcFileTime
+    };
 
     private void RecordManifestDeleteLocked(string virtualPath)
     {
@@ -987,14 +1001,6 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             long projectedLen = Math.Max(handle.Store.LogicalLength, writeOffset + writeLen);
             bool inSmallGcwalScope = _pendingGcwalBlobs.ContainsKey(entry.BlobId) || _gcwalResidentBlobs.Contains(entry.BlobId);
 
-            if (!isUnclosedNew && inSmallGcwalScope && projectedLen > GroupWalMaxBlobBytes)
-            {
-                if (_gcwalResidentBlobs.Contains(entry.BlobId))
-                    CheckpointGcwalToDiskLocked();
-                RemovePendingGcwalBlobLocked(entry.BlobId);
-                inSmallGcwalScope = false;
-            }
-
             bool useDeferredWrite = isUnclosedNew || (inSmallGcwalScope && projectedLen <= GroupWalMaxBlobBytes);
             bool willExtend = (writeOffset + writeLen) > handle.Store.LogicalLength;
             byte[] temp = new byte[writeLen];
@@ -1019,7 +1025,7 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             entry.LastWriteTimeUtcFileTime = now;
             entry.ChangeTimeUtcFileTime = now;
             ctx.Modified = true;
-            if (!isUnclosedNew)
+            if (!isUnclosedNew && !inSmallGcwalScope)
             {
                 RecordManifestUpsertLocked(entry);
                 _manifestDirty = true;
@@ -1039,10 +1045,10 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             FileInfo = default;
             if (FileDesc is OpenFileContext ctx)
             {
+                bool needCheckpoint = false;
                 if (!ctx.IsDirectory && ctx.BlobId != Guid.Empty)
                 {
-                    if (_gcwalResidentBlobs.Contains(ctx.BlobId))
-                        CheckpointGcwalToDiskLocked();
+                    needCheckpoint = _gcwalResidentBlobs.Contains(ctx.BlobId);
                     _pendingNewUnclosedBlobs.Remove(ctx.BlobId);
                     RemovePendingGcwalBlobLocked(ctx.BlobId);
                     if (_openBlobs.TryGetValue(ctx.BlobId, out var handle))
@@ -1057,6 +1063,8 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
                     RecordManifestUpsertLocked(entry);
                     FillFileInfo(entry, out FileInfo);
                 }
+                if (needCheckpoint)
+                    CheckpointGcwalToDiskLocked();
             }
 
             if (_manifestDirty || _pendingGcwalBlobs.Count > 0 || _pendingManifestDeletes.Count > 0 || _pendingManifestUpserts.Count > 0)
@@ -1381,13 +1389,15 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
                         return;
                     }
 
-                    if (_gcwalResidentBlobs.Contains(ctx.BlobId))
-                        CheckpointGcwalToDiskLocked();
+                    bool wasResident = _gcwalResidentBlobs.Contains(ctx.BlobId);
                     RemovePendingGcwalBlobLocked(ctx.BlobId);
                     handle.Store.SuppressFlushOnDispose = false;
                     handle.Store.Flush();
                     _manifestDirty = true;
-                    FlushGroupCommitLocked();
+                    if (wasResident)
+                        CheckpointGcwalToDiskLocked();
+                    else
+                        FlushGroupCommitLocked();
                     return;
                 }
 

@@ -541,11 +541,94 @@ public sealed class Phase2aTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task Phase2a_2A13_SmallToLargeGrowth_CrashRecovery_NeverCorrupts()
+    {
+        Assert.True(VaultMountManager.IsWinFspInstalled(out _), "WinFsp is not installed.");
+
+        string vaultId;
+        string storeDir;
+        byte[] data1Kb = new byte[1024];
+        byte[] extraTail = new byte[1024 * 1024 - 1024];
+        var rng = new Random(202613);
+        rng.NextBytes(data1Kb);
+        rng.NextBytes(extraTail);
+
+        byte[] expected1Mb = new byte[1024 * 1024];
+        Buffer.BlockCopy(data1Kb, 0, expected1Mb, 0, data1Kb.Length);
+        Buffer.BlockCopy(extraTail, 0, expected1Mb, data1Kb.Length, extraTail.Length);
+        string expected1MbSha = Convert.ToHexString(SHA256.HashData(expected1Mb));
+
+        string crashSnapshot = Path.Combine(_sandbox, "GrowCrashSnapshot");
+
+        using (var m = TestHelpers.NewManager(_appData, _sandbox))
+        {
+            var vm = await m.ProtectFolderAsync(_vaultFolder, TestHelpers.DefaultPassword);
+            vaultId = vm.VaultId;
+            storeDir = vm.VaultStoreDirectory;
+            Assert.True(await m.UnlockVaultAsync(vaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+
+            string targetPath = Path.Combine(_vaultFolder, "grow.bin");
+            File.WriteAllBytes(targetPath, data1Kb);
+
+            // Wait <= 950 ms until the 1 KB file enters an active group batch (not checkpointed yet).
+            string gcwalDir = VaultGroupJournal.GetJournalDirectory(storeDir);
+            var w = Stopwatch.StartNew();
+            while (w.ElapsedMilliseconds < 950 &&
+                   (!Directory.Exists(gcwalDir) || Directory.GetFiles(gcwalDir, "batch_*.wal").Length == 0))
+            {
+                await Task.Delay(25);
+            }
+            Assert.True(Directory.Exists(gcwalDir) && Directory.GetFiles(gcwalDir, "batch_*.wal").Length > 0,
+                "Expected 1 KB file to enter an uncheckpointed group batch within 1 s.");
+
+            // Before checkpointing, grow the SAME file from 1 KB to 1 MB through normal WinFsp path and close it.
+            using (var fs = new FileStream(targetPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                fs.Seek(0, SeekOrigin.End);
+                fs.Write(extraTail, 0, extraTail.Length);
+            }
+
+            // Wait > 1 second after closing the 1 MB handle, then snapshot store WITHOUT clean Lock checkpoint.
+            await Task.Delay(1100);
+            CopyDirectory(storeDir, crashSnapshot);
+
+            Assert.Equal(LockAttemptResult.Locked, m.TryLockVault(vaultId, force: false, out _));
+
+            // Simulate crash by replacing store with pre-Lock crash snapshot.
+            TestHelpers.SafeDeleteDirectory(storeDir);
+            CopyDirectory(crashSnapshot, storeDir);
+        }
+
+        using (var mAfterCrash = TestHelpers.NewManager(_appData, _sandbox))
+        {
+            Assert.True(await mAfterCrash.UnlockVaultAsync(vaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+            byte[] actual = File.ReadAllBytes(Path.Combine(_vaultFolder, "grow.bin"));
+            Assert.Equal(expected1Mb.Length, actual.Length);
+            Assert.Equal(expected1MbSha, Convert.ToHexString(SHA256.HashData(actual)));
+            Assert.Equal(LockAttemptResult.Locked, mAfterCrash.TryLockVault(vaultId, force: false, out _));
+        }
+    }
+
     private static void CopyDirectory(string sourceDir, string destDir)
     {
         Directory.CreateDirectory(destDir);
         foreach (string file in Directory.GetFiles(sourceDir))
-            File.Copy(file, Path.Combine(destDir, Path.GetFileName(file)), overwrite: true);
+        {
+            string destFile = Path.Combine(destDir, Path.GetFileName(file));
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                try
+                {
+                    File.Copy(file, destFile, overwrite: true);
+                    break;
+                }
+                catch (IOException) when (attempt < 19)
+                {
+                    Thread.Sleep(50);
+                }
+            }
+        }
         foreach (string sub in Directory.GetDirectories(sourceDir))
             CopyDirectory(sub, Path.Combine(destDir, Path.GetFileName(sub)));
     }
