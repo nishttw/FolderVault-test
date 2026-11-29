@@ -42,6 +42,8 @@ public static class VaultCrypto
     public const int SaltSizeBytes = 32;
     public const int NonceSizeBytes = 12;
     public const int TagSizeBytes = 16;
+    public const int LegacyFormatVersion = 2;
+    public const int AuthenticatedFormatVersion = 3;
 
     // Safe Argon2id parameter bounds to prevent DoS via tampered vault.meta
     public const int MinKdfMemoryKiB = 16384;   // 16 MiB
@@ -221,6 +223,41 @@ public static class VaultCrypto
         out VaultMetadata metadata,
         out int macValueStart,
         out int macValueLength)
+        => ParseVaultMetadataStrictCore(
+            rawBytes,
+            allowMissingAuthenticatedMac: false,
+            out metadata,
+            out macValueStart,
+            out macValueLength);
+
+    public static bool IsMissingMacForAuthenticatedVersion(byte[]? rawBytes)
+    {
+        if (rawBytes == null || rawBytes.Length == 0)
+            return false;
+
+        try
+        {
+            ParseVaultMetadataStrictCore(
+                rawBytes,
+                allowMissingAuthenticatedMac: true,
+                out VaultMetadata meta,
+                out int macStart,
+                out _);
+            return meta.FormatVersion >= AuthenticatedFormatVersion &&
+                   (macStart < 0 || string.IsNullOrEmpty(meta.MetadataMacBase64));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void ParseVaultMetadataStrictCore(
+        byte[] rawBytes,
+        bool allowMissingAuthenticatedMac,
+        out VaultMetadata metadata,
+        out int macValueStart,
+        out int macValueLength)
     {
         if (rawBytes == null || rawBytes.Length == 0)
             throw new CryptographicException("Vault metadata is damaged or tampered: empty file.");
@@ -397,8 +434,31 @@ public static class VaultCrypto
         }
 
         ValidateKdfParameters(meta);
+        if (!allowMissingAuthenticatedMac &&
+            meta.FormatVersion >= AuthenticatedFormatVersion &&
+            (macValueStart < 0 || string.IsNullOrEmpty(meta.MetadataMacBase64)))
+        {
+            throw new CryptographicException(
+                $"Vault metadata is damaged or tampered: FormatVersion {meta.FormatVersion} requires MetadataMacBase64.");
+        }
         metadata = meta;
     }
+
+    public static bool RequiresUpgradedMetadata(VaultManifest manifest)
+        => manifest.MetadataMacRequired || manifest.MinMetadataFormatVersion >= AuthenticatedFormatVersion;
+
+    public static void EnforceMetadataPolicy(VaultMetadata metadata, VaultManifest manifest)
+    {
+        if (RequiresUpgradedMetadata(manifest) &&
+            (metadata.FormatVersion < AuthenticatedFormatVersion || string.IsNullOrEmpty(metadata.MetadataMacBase64)))
+        {
+            throw new CryptographicException(
+                $"Vault metadata is damaged or tampered: manifest requires FormatVersion {AuthenticatedFormatVersion} with MetadataMacBase64.");
+        }
+    }
+
+    public static VaultManifest LoadEncryptedManifestExactFile(string filePath, byte[] manifestKey, string vaultId)
+        => LoadManifestFileInternal(filePath, manifestKey, vaultId);
 
     public static byte[] SerializeAuthenticatedMetadata(
         VaultMetadata metadata,
@@ -449,6 +509,13 @@ public static class VaultCrypto
 
         if (macStart < 0 || metadata.MetadataMacBase64 == null)
         {
+            if (metadata.FormatVersion >= AuthenticatedFormatVersion)
+            {
+                CryptographicOperations.ZeroMemory(masterKey);
+                throw new CryptographicException(
+                    $"Vault metadata is damaged or tampered (missing MAC for FormatVersion {metadata.FormatVersion}).");
+            }
+
             needsLegacyMacUpgrade = true;
             return masterKey;
         }
@@ -465,7 +532,7 @@ public static class VaultCrypto
                 CryptographicOperations.ZeroMemory(masterKey);
                 throw new CryptographicException("Vault metadata is damaged or tampered (MAC verification failed).");
             }
-            needsLegacyMacUpgrade = false;
+            needsLegacyMacUpgrade = metadata.FormatVersion < AuthenticatedFormatVersion;
             return masterKey;
         }
         finally

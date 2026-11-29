@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using FolderVault.Crypto;
 using FolderVault.FileSystem;
 using FolderVault.Models;
@@ -338,16 +339,25 @@ public sealed class Phase2aTests : IDisposable
         CryptographicOperations.ZeroMemory(recoveredMk!);
         Assert.Contains(notices, n => n.Contains("vault.meta.bak", StringComparison.OrdinalIgnoreCase));
 
-        // Legacy vault without MetadataMacBase64 upgrades on first unlock and notifies user once
-        string legacyJson = System.Text.RegularExpressions.Regex.Replace(
-            cleanJson, @",\s*""MetadataMacBase64"":\s*""[^""]+""", string.Empty);
-        File.Delete(bakPath);
-        File.WriteAllBytes(metaPath, Encoding.UTF8.GetBytes(legacyJson));
+        // Genuine legacy v2 vault (without MetadataMacBase64 and with v2 manifest) upgrades once to v3 and notifies user
+        byte[]? mkForLegacy = VaultManager.UnwrapAndVerifyVaultMetadata(
+            vm.VaultStoreDirectory, TestHelpers.DefaultPassword, false, null, out VaultMetadata v3Meta);
+        Assert.NotNull(mkForLegacy);
+        try
+        {
+            DowngradeVaultToAuthenticLegacyV2(vm.VaultStoreDirectory, TestHelpers.DefaultPassword, mkForLegacy!, v3Meta);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(mkForLegacy!);
+        }
+
         notices.Clear();
         byte[]? legacyMk = VaultManager.UnwrapAndVerifyVaultMetadata(
             vm.VaultStoreDirectory, TestHelpers.DefaultPassword, true, notices.Add, out VaultMetadata upgraded);
         Assert.NotNull(legacyMk);
         CryptographicOperations.ZeroMemory(legacyMk!);
+        Assert.Equal(VaultCrypto.AuthenticatedFormatVersion, upgraded.FormatVersion);
         Assert.False(string.IsNullOrEmpty(upgraded.MetadataMacBase64));
         Assert.Contains(notices, n => n.Contains("MAC", StringComparison.OrdinalIgnoreCase));
     }
@@ -638,6 +648,194 @@ public sealed class Phase2aTests : IDisposable
         finally
         {
             CryptographicOperations.ZeroMemory(mk);
+        }
+    }
+
+    [Fact]
+    public async Task Phase2a_2A18_VaultMetadata_BlocksMacStrippingAndVersionDowngrades()
+    {
+        Assert.True(VaultMountManager.IsWinFspInstalled(out _), "WinFsp is not installed.");
+
+        // Part 1: (a) & (b) on a fresh v3 upgraded vault
+        using (var m = TestHelpers.NewManager(_appData, _sandbox))
+        {
+            File.WriteAllText(Path.Combine(_vaultFolder, "secret.txt"), "downgrade guard payload");
+            var vm = await m.ProtectFolderAsync(_vaultFolder, TestHelpers.DefaultPassword);
+            string metaPath = Path.Combine(vm.VaultStoreDirectory, "vault.meta");
+            string bakPath = Path.Combine(vm.VaultStoreDirectory, "vault.meta.bak");
+
+            byte[] cleanV3 = File.ReadAllBytes(metaPath);
+            string cleanV3Json = Encoding.UTF8.GetString(cleanV3);
+            Assert.Contains("\"FormatVersion\": 3", cleanV3Json);
+            Assert.Contains("\"MetadataMacBase64\"", cleanV3Json);
+
+            // (a) Delete MetadataMacBase64 on v3 vault.meta -> unlock rejected (both with .bak intact and .bak deleted)
+            string strippedJson = System.Text.RegularExpressions.Regex.Replace(
+                cleanV3Json, @",\s*""MetadataMacBase64"":\s*""[^""]+""", string.Empty);
+            File.WriteAllBytes(metaPath, Encoding.UTF8.GetBytes(strippedJson));
+
+            await Assert.ThrowsAsync<CryptographicException>(() =>
+                m.UnlockVaultAsync(vm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+
+            File.Delete(bakPath);
+            await Assert.ThrowsAsync<CryptographicException>(() =>
+                m.UnlockVaultAsync(vm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+
+            // Restore clean v3 vault.meta & .bak before testing (b)
+            File.WriteAllBytes(metaPath, cleanV3);
+            File.WriteAllBytes(bakPath, cleanV3);
+
+            // (b) Delete MetadataMacBase64 AND change DisplayName -> rejected, not re-signed, and .bak/DisplayName unchanged
+            string originalDisplayName = vm.DisplayName;
+            string tamperedJson = strippedJson.Replace(
+                $"\"DisplayName\": \"{originalDisplayName}\"",
+                "\"DisplayName\": \"EvilVaultName\"");
+            byte[] tamperedBytes = Encoding.UTF8.GetBytes(tamperedJson);
+            File.WriteAllBytes(metaPath, tamperedBytes);
+
+            using var mReloaded = TestHelpers.NewManager(_appData, _sandbox);
+            await Assert.ThrowsAsync<CryptographicException>(() =>
+                mReloaded.UnlockVaultAsync(vm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+
+            // Untrusted tampering was never accepted, signed, or applied to .bak / loaded vault listing
+            Assert.Equal(tamperedBytes, File.ReadAllBytes(metaPath));
+            var bakMeta = VaultCrypto.ParseVaultMetadataStrict(File.ReadAllBytes(bakPath));
+            Assert.Equal(originalDisplayName, bakMeta.DisplayName);
+            Assert.Equal(originalDisplayName, Assert.Single(mReloaded.Vaults).DisplayName);
+
+            // Also verify rejection without .bak present and ensure primary file is never re-signed
+            File.Delete(bakPath);
+            using var mReloadedNoBak = TestHelpers.NewManager(_appData, _sandbox);
+            await Assert.ThrowsAsync<CryptographicException>(() =>
+                mReloadedNoBak.UnlockVaultAsync(vm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+            Assert.Equal(tamperedBytes, File.ReadAllBytes(metaPath));
+        }
+
+        // Part 2: (d) & (c) on a separate sandbox with an authentic legacy v2 vault
+        string legacySandbox = Path.Combine(Path.GetTempPath(), "FVPhase2aLegacy_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string legacyAppData = Path.Combine(legacySandbox, "AppData");
+            string legacyTarget = Path.Combine(legacySandbox, "LegacyDocs");
+            Directory.CreateDirectory(legacyAppData);
+            Directory.CreateDirectory(legacyTarget);
+            File.WriteAllText(Path.Combine(legacyTarget, "doc.txt"), "legacy data must stay safe");
+
+            using var mLegacy = TestHelpers.NewManager(legacyAppData, legacySandbox);
+            var lvm = await mLegacy.ProtectFolderAsync(legacyTarget, TestHelpers.DefaultPassword);
+            string storeDir = lvm.VaultStoreDirectory;
+            string metaPath = Path.Combine(storeDir, "vault.meta");
+            string bakPath = Path.Combine(storeDir, "vault.meta.bak");
+            string manifestPath = Path.Combine(storeDir, "manifest.enc");
+
+            byte[] mk = VaultManager.UnwrapAndVerifyVaultMetadata(
+                storeDir, TestHelpers.DefaultPassword, false, null, out VaultMetadata curMeta)!;
+            try
+            {
+                DowngradeVaultToAuthenticLegacyV2(storeDir, TestHelpers.DefaultPassword, mk, curMeta);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(mk);
+            }
+
+            byte[] preUpgradeV2Meta = File.ReadAllBytes(metaPath);
+
+            // (d) Genuine legacy v2 vault upgrades once on first unlock, bumps FormatVersion=3, sets manifest policy
+            var upgradeNotices = new List<string>();
+            mLegacy.StatusMessage += msg =>
+            {
+                if (msg.Contains("Security upgrade", StringComparison.OrdinalIgnoreCase))
+                    upgradeNotices.Add(msg);
+            };
+
+            Assert.True(await mLegacy.UnlockVaultAsync(lvm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+            Assert.Equal("legacy data must stay safe", File.ReadAllText(Path.Combine(legacyTarget, "doc.txt")));
+            Assert.Equal(LockAttemptResult.Locked, mLegacy.TryLockVault(lvm.VaultId, force: true, out _));
+            Assert.Single(upgradeNotices);
+
+            VaultMetadata upgradedPri = VaultCrypto.ParseVaultMetadataStrict(File.ReadAllBytes(metaPath));
+            VaultMetadata upgradedBak = VaultCrypto.ParseVaultMetadataStrict(File.ReadAllBytes(bakPath));
+            Assert.Equal(VaultCrypto.AuthenticatedFormatVersion, upgradedPri.FormatVersion);
+            Assert.Equal(VaultCrypto.AuthenticatedFormatVersion, upgradedBak.FormatVersion);
+            Assert.False(string.IsNullOrEmpty(upgradedPri.MetadataMacBase64));
+            Assert.False(string.IsNullOrEmpty(upgradedBak.MetadataMacBase64));
+
+            byte[] mkAfter = VaultManager.UnwrapAndVerifyVaultMetadata(
+                storeDir, TestHelpers.DefaultPassword, false, null, out _)!;
+            try
+            {
+                byte[] manifestKey = VaultCrypto.DeriveManifestKey(mkAfter, lvm.VaultId);
+                try
+                {
+                    VaultManifest mDisk = VaultCrypto.LoadEncryptedManifest(manifestPath, manifestKey, lvm.VaultId);
+                    Assert.True(mDisk.MetadataMacRequired);
+                    Assert.Equal(VaultCrypto.AuthenticatedFormatVersion, mDisk.MinMetadataFormatVersion);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(manifestKey);
+                }
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(mkAfter);
+            }
+
+            // Second unlock must not re-upgrade or emit duplicate upgrade notices
+            Assert.True(await mLegacy.UnlockVaultAsync(lvm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+            Assert.Equal(LockAttemptResult.Locked, mLegacy.TryLockVault(lvm.VaultId, force: true, out _));
+            Assert.Single(upgradeNotices);
+
+            // (c) Replace vault.meta with pre-upgrade v2 copy -> rejected (even with v3 .bak intact or v2 .bak)
+            File.WriteAllBytes(metaPath, preUpgradeV2Meta);
+            await Assert.ThrowsAsync<CryptographicException>(() =>
+                mLegacy.UnlockVaultAsync(lvm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+
+            File.WriteAllBytes(bakPath, preUpgradeV2Meta);
+            await Assert.ThrowsAsync<CryptographicException>(() =>
+                mLegacy.UnlockVaultAsync(lvm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+
+            // .bak fallback also cannot downgrade: damaged primary + pre-upgrade v2 .bak -> rejected and damaged primary preserved
+            byte[] damagedPrimary = Encoding.UTF8.GetBytes("{ corrupt primary");
+            File.WriteAllBytes(metaPath, damagedPrimary);
+            await Assert.ThrowsAsync<CryptographicException>(() =>
+                mLegacy.UnlockVaultAsync(lvm.VaultId, TestHelpers.DefaultPassword, openInExplorer: false));
+            Assert.Equal(damagedPrimary, File.ReadAllBytes(metaPath));
+        }
+        finally
+        {
+            TestHelpers.SafeDeleteDirectory(legacySandbox);
+        }
+    }
+
+    private static void DowngradeVaultToAuthenticLegacyV2(
+        string vaultStoreDir,
+        byte[] passwordUtf8,
+        byte[] masterKey,
+        VaultMetadata currentMeta)
+    {
+        byte[] manifestKey = VaultCrypto.DeriveManifestKey(masterKey, currentMeta.VaultId);
+        try
+        {
+            string manifestPath = Path.Combine(vaultStoreDir, "manifest.enc");
+            var manifest = VaultCrypto.LoadEncryptedManifest(manifestPath, manifestKey, currentMeta.VaultId);
+            manifest.MetadataMacRequired = false;
+            manifest.MinMetadataFormatVersion = VaultCrypto.LegacyFormatVersion;
+            VaultCrypto.SaveEncryptedManifest(manifestPath, manifest, manifestKey, currentMeta.VaultId);
+            File.Copy(manifestPath, manifestPath + ".bak", overwrite: true);
+
+            currentMeta.FormatVersion = VaultCrypto.LegacyFormatVersion;
+            currentMeta.MetadataMacBase64 = null;
+            VaultCrypto.WrapMasterKey(passwordUtf8, masterKey, currentMeta);
+
+            byte[] rawV2 = JsonSerializer.SerializeToUtf8Bytes(currentMeta, new JsonSerializerOptions { WriteIndented = true });
+            File.WriteAllBytes(Path.Combine(vaultStoreDir, "vault.meta"), rawV2);
+            File.WriteAllBytes(Path.Combine(vaultStoreDir, "vault.meta.bak"), rawV2);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(manifestKey);
         }
     }
 

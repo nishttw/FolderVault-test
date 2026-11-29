@@ -266,7 +266,7 @@ public sealed class VaultManager : IDisposable
 
         var metadata = new VaultMetadata
         {
-            FormatVersion = 2,
+            FormatVersion = VaultCrypto.AuthenticatedFormatVersion,
             VaultId = vaultId,
             DisplayName = displayName,
             OriginalFolderPath = folderPath,
@@ -285,7 +285,11 @@ public sealed class VaultManager : IDisposable
         {
             await Task.Run(() =>
             {
-                var manifest = new VaultManifest();
+                var manifest = new VaultManifest
+                {
+                    MetadataMacRequired = true,
+                    MinMetadataFormatVersion = VaultCrypto.AuthenticatedFormatVersion
+                };
                 VaultGroupJournal.EnsureEpochInitialized(manifest);
                 long now = DateTime.UtcNow.ToFileTimeUtc();
                 manifest.Entries["\\"] = new VaultEntry
@@ -756,6 +760,8 @@ public sealed class VaultManager : IDisposable
         if (!Directory.Exists(vaultStoreDir))
             throw new DirectoryNotFoundException($"Vault store directory missing: {vaultStoreDir}");
 
+        _ = LoadVaultMetadataWithRecovery(vaultStoreDir);
+
         byte[]? masterKey = UnwrapAndVerifyVaultMetadata(
             vaultStoreDir, passwordUtf8, allowUpgradeLegacyMac: false, notify: null, out VaultMetadata diskMeta);
         if (masterKey == null)
@@ -1212,9 +1218,10 @@ public sealed class VaultManager : IDisposable
         var vm = Vaults.FirstOrDefault(v => v.VaultId == vaultId)
                  ?? throw new InvalidOperationException("Protected folder not found in registry.");
 
+        VaultMetadata metadata = null!;
         byte[]? masterKey = await Task.Run(() => UnwrapAndVerifyVaultMetadata(
-            vm.VaultStoreDirectory, passwordUtf8, allowUpgradeLegacyMac: true,
-            msg => StatusMessage?.Invoke(msg), out _));
+            vm.VaultStoreDirectory, passwordUtf8, allowUpgradeLegacyMac: false,
+            msg => StatusMessage?.Invoke(msg), out metadata, useBackupManifestForPolicy: true));
         if (masterKey == null)
             return false;
 
@@ -1222,7 +1229,19 @@ public sealed class VaultManager : IDisposable
         try
         {
             string manifestPath = Path.Combine(vm.VaultStoreDirectory, "manifest.enc");
-            await Task.Run(() => VaultCrypto.RecoverManifestFromBackup(manifestPath, manifestKey, vaultId));
+            await Task.Run(() =>
+            {
+                VaultManifest recovered = VaultCrypto.RecoverManifestFromBackup(manifestPath, manifestKey, vaultId);
+                UpgradeMetadataAndManifestToCurrent(
+                    vm.VaultStoreDirectory,
+                    passwordUtf8,
+                    masterKey,
+                    manifestKey,
+                    metadata,
+                    recovered,
+                    updateManifest: true,
+                    msg => StatusMessage?.Invoke(msg));
+            });
             StatusMessage?.Invoke($"Loaded backup index for '{vm.DisplayName}'.");
             return true;
         }
@@ -1374,6 +1393,7 @@ public sealed class VaultManager : IDisposable
                     Path.Combine(vm.VaultStoreDirectory, "manifest.enc"),
                     manifestKey,
                     vaultId);
+                VaultCrypto.EnforceMetadataPolicy(metadata, manifest);
 
                 var replay = VaultGroupJournal.ReplayPendingIfAny(
                     vm.VaultStoreDirectory,
@@ -1540,7 +1560,7 @@ public sealed class VaultManager : IDisposable
 
             try
             {
-                var meta = LoadVaultMetadataWithRecovery(dir);
+                var meta = LoadVaultMetadataWithRecoveryOrPeek(dir);
                 bool hasConflict = !_mountManager.IsMounted(meta.VaultId) && Directory.Exists(meta.OriginalFolderPath);
                 string? conflictWarning = hasConflict
                     ? $"Warning: a folder already exists at {meta.OriginalFolderPath}; rename it before unlocking."
@@ -1658,29 +1678,66 @@ public sealed class VaultManager : IDisposable
         byte[] passwordUtf8,
         bool allowUpgradeLegacyMac,
         Action<string>? notify,
-        out VaultMetadata metadata)
+        out VaultMetadata metadata,
+        bool useBackupManifestForPolicy = false)
     {
         string primary = Path.Combine(vaultStoreDir, "vault.meta");
         string backup = Path.Combine(vaultStoreDir, "vault.meta.bak");
 
         byte[]? rawPrimary = null;
         Exception? primaryError = null;
+        bool primaryBlockedFromFallback = false;
+        int primaryFormatVersion = 0;
         if (File.Exists(primary))
         {
             try
             {
                 rawPrimary = File.ReadAllBytes(primary);
+                if (VaultCrypto.IsMissingMacForAuthenticatedVersion(rawPrimary))
+                {
+                    primaryBlockedFromFallback = true;
+                    throw new CryptographicException(
+                        $"Vault metadata is damaged or tampered: FormatVersion {VaultCrypto.AuthenticatedFormatVersion} requires MetadataMacBase64.");
+                }
+
                 byte[]? mk = VaultCrypto.TryUnwrapAndAuthenticateMetadata(
-                    passwordUtf8, rawPrimary, out metadata, out bool needsLegacyMac);
+                    passwordUtf8, rawPrimary, out VaultMetadata candidateMeta, out bool needsLegacyMac);
+                primaryFormatVersion = candidateMeta.FormatVersion;
                 if (mk != null)
                 {
-                    if (needsLegacyMac && allowUpgradeLegacyMac)
+                    try
                     {
-                        SaveVaultMetadataAtomic(vaultStoreDir, metadata, mk, syncBackupToNewCommitted: true);
-                        notify?.Invoke($"Security upgrade: added tamper-detection MAC to vault metadata for '{metadata.DisplayName}'.");
+                        ValidateAndOptionallyUpgradeMetadata(
+                            vaultStoreDir,
+                            passwordUtf8,
+                            mk,
+                            candidateMeta,
+                            needsLegacyMac,
+                            allowUpgradeLegacyMac,
+                            useBackupManifestForPolicy,
+                            notify);
+                        metadata = candidateMeta;
+                        return mk;
                     }
-                    return mk;
+                    catch (ManifestRecoveryRequiredException)
+                    {
+                        CryptographicOperations.ZeroMemory(mk);
+                        throw;
+                    }
+                    catch
+                    {
+                        CryptographicOperations.ZeroMemory(mk);
+                        // Primary metadata unwrapped the master key cleanly but failed manifest downgrade policy;
+                        // refuse .bak fallback so a swapped pre-upgrade vault.meta cannot unlock via .bak.
+                        if (needsLegacyMac)
+                            primaryBlockedFromFallback = true;
+                        throw;
+                    }
                 }
+            }
+            catch (ManifestRecoveryRequiredException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -1692,7 +1749,7 @@ public sealed class VaultManager : IDisposable
             primaryError = new FileNotFoundException("Primary vault.meta is missing.", primary);
         }
 
-        if (File.Exists(backup))
+        if (!primaryBlockedFromFallback && File.Exists(backup))
         {
             byte[] rawBackup = File.ReadAllBytes(backup);
             bool backupIdentical = rawPrimary != null && rawBackup.AsSpan().SequenceEqual(rawPrimary);
@@ -1700,14 +1757,62 @@ public sealed class VaultManager : IDisposable
             {
                 try
                 {
+                    if (VaultCrypto.IsMissingMacForAuthenticatedVersion(rawBackup))
+                    {
+                        throw new CryptographicException(
+                            $"Vault metadata backup is damaged or tampered: FormatVersion {VaultCrypto.AuthenticatedFormatVersion} requires MetadataMacBase64.");
+                    }
+
                     byte[]? mkBak = VaultCrypto.TryUnwrapAndAuthenticateMetadata(
                         passwordUtf8, rawBackup, out VaultMetadata bakMeta, out bool bakLegacyMac);
                     if (mkBak != null)
                     {
+                        if (primaryFormatVersion > bakMeta.FormatVersion)
+                        {
+                            CryptographicOperations.ZeroMemory(mkBak);
+                            throw new CryptographicException(
+                                $"Vault metadata backup cannot downgrade FormatVersion {primaryFormatVersion} to {bakMeta.FormatVersion}.");
+                        }
+
+                        try
+                        {
+                            // Enforce manifest anti-downgrade policy BEFORE touching primary or backup on disk.
+                            ValidateAndOptionallyUpgradeMetadata(
+                                vaultStoreDir,
+                                passwordUtf8,
+                                mkBak,
+                                bakMeta,
+                                needsLegacyUpgrade: false,
+                                allowUpgradeLegacyMac: false,
+                                useBackupManifestForPolicy: useBackupManifestForPolicy,
+                                notify: null);
+                        }
+                        catch
+                        {
+                            CryptographicOperations.ZeroMemory(mkBak);
+                            throw;
+                        }
+
                         PreserveDamagedMetadataIfPresent(primary);
                         if (bakLegacyMac && allowUpgradeLegacyMac)
                         {
-                            SaveVaultMetadataAtomic(vaultStoreDir, bakMeta, mkBak, syncBackupToNewCommitted: true);
+                            try
+                            {
+                                ValidateAndOptionallyUpgradeMetadata(
+                                    vaultStoreDir,
+                                    passwordUtf8,
+                                    mkBak,
+                                    bakMeta,
+                                    needsLegacyUpgrade: true,
+                                    allowUpgradeLegacyMac: true,
+                                    useBackupManifestForPolicy: useBackupManifestForPolicy,
+                                    notify: notify);
+                            }
+                            catch
+                            {
+                                CryptographicOperations.ZeroMemory(mkBak);
+                                throw;
+                            }
                         }
                         else
                         {
@@ -1722,6 +1827,10 @@ public sealed class VaultManager : IDisposable
                         metadata = bakMeta;
                         return mkBak;
                     }
+                }
+                catch (ManifestRecoveryRequiredException)
+                {
+                    throw;
                 }
                 catch (Exception bakEx)
                 {
@@ -1739,6 +1848,89 @@ public sealed class VaultManager : IDisposable
             ? VaultCrypto.ParseVaultMetadataStrict(rawPrimary)
             : new VaultMetadata();
         return null;
+    }
+
+    private static void ValidateAndOptionallyUpgradeMetadata(
+        string vaultStoreDir,
+        byte[] passwordUtf8,
+        byte[] masterKey,
+        VaultMetadata meta,
+        bool needsLegacyUpgrade,
+        bool allowUpgradeLegacyMac,
+        bool useBackupManifestForPolicy,
+        Action<string>? notify)
+    {
+        byte[] manifestKey = VaultCrypto.DeriveManifestKey(masterKey, meta.VaultId);
+        try
+        {
+            string manifestPath = Path.Combine(vaultStoreDir, "manifest.enc");
+            VaultManifest? manifest = null;
+            if (useBackupManifestForPolicy)
+            {
+                string bakManifestPath = manifestPath + ".bak";
+                if (File.Exists(bakManifestPath))
+                    manifest = VaultCrypto.LoadEncryptedManifestExactFile(bakManifestPath, manifestKey, meta.VaultId);
+            }
+            else if (File.Exists(manifestPath) || File.Exists(manifestPath + ".bak"))
+            {
+                manifest = VaultCrypto.LoadEncryptedManifest(manifestPath, manifestKey, meta.VaultId);
+            }
+
+            if (manifest != null)
+                VaultCrypto.EnforceMetadataPolicy(meta, manifest);
+
+            if (allowUpgradeLegacyMac &&
+                (needsLegacyUpgrade || (manifest != null && !VaultCrypto.RequiresUpgradedMetadata(manifest))))
+            {
+                UpgradeMetadataAndManifestToCurrent(
+                    vaultStoreDir,
+                    passwordUtf8,
+                    masterKey,
+                    manifestKey,
+                    meta,
+                    manifest,
+                    updateManifest: !useBackupManifestForPolicy,
+                    notify);
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(manifestKey);
+        }
+    }
+
+    private static void UpgradeMetadataAndManifestToCurrent(
+        string vaultStoreDir,
+        byte[] passwordUtf8,
+        byte[] masterKey,
+        byte[] manifestKey,
+        VaultMetadata meta,
+        VaultManifest? manifest,
+        bool updateManifest,
+        Action<string>? notify)
+    {
+        bool upgradedMeta = false;
+        if (meta.FormatVersion < VaultCrypto.AuthenticatedFormatVersion ||
+            string.IsNullOrEmpty(meta.MetadataMacBase64))
+        {
+            meta.FormatVersion = VaultCrypto.AuthenticatedFormatVersion;
+            VaultCrypto.WrapMasterKey(passwordUtf8, masterKey, meta);
+            SaveVaultMetadataAtomic(vaultStoreDir, meta, masterKey, syncBackupToNewCommitted: true);
+            upgradedMeta = true;
+        }
+
+        if (updateManifest && manifest != null && !VaultCrypto.RequiresUpgradedMetadata(manifest))
+        {
+            manifest.MetadataMacRequired = true;
+            manifest.MinMetadataFormatVersion = VaultCrypto.AuthenticatedFormatVersion;
+            VaultCrypto.SaveEncryptedManifest(Path.Combine(vaultStoreDir, "manifest.enc"), manifest, manifestKey, meta.VaultId);
+        }
+
+        if (upgradedMeta)
+        {
+            notify?.Invoke(
+                $"Security upgrade: upgraded '{meta.DisplayName}' to FormatVersion {VaultCrypto.AuthenticatedFormatVersion} with tamper-detection MAC.");
+        }
     }
 
     private static void PreserveDamagedMetadataIfPresent(string primaryPath)
@@ -1760,26 +1952,64 @@ public sealed class VaultManager : IDisposable
         string primary = Path.Combine(vaultStoreDir, "vault.meta");
         string backup = Path.Combine(vaultStoreDir, "vault.meta.bak");
 
-        if (TryLoadMetadataFile(primary, out var meta))
+        byte[]? rawPrimary = File.Exists(primary) ? File.ReadAllBytes(primary) : null;
+        if (VaultCrypto.IsMissingMacForAuthenticatedVersion(rawPrimary))
+        {
+            throw new CryptographicException(
+                $"Vault metadata is damaged or tampered: FormatVersion {VaultCrypto.AuthenticatedFormatVersion} requires MetadataMacBase64.");
+        }
+
+        if (rawPrimary != null && TryLoadMetadataBytes(rawPrimary, out var meta))
             return meta!;
 
-        if (TryLoadMetadataFile(backup, out var recovered))
+        if (File.Exists(backup))
         {
-            WriteAllBytesFlushed(primary + ".tmp", File.ReadAllBytes(backup));
-            File.Move(primary + ".tmp", primary, overwrite: true);
-            return recovered!;
+            byte[] rawBackup = File.ReadAllBytes(backup);
+            if (TryLoadMetadataBytes(rawBackup, out var recovered))
+                return recovered!;
         }
 
         throw new InvalidDataException($"Both vault.meta and vault.meta.bak are missing or corrupted in '{vaultStoreDir}'.");
+    }
+
+    private static VaultMetadata LoadVaultMetadataWithRecoveryOrPeek(string vaultStoreDir)
+    {
+        try
+        {
+            return LoadVaultMetadataWithRecovery(vaultStoreDir);
+        }
+        catch (CryptographicException)
+        {
+            // Keep registered vault visible in UI list when primary is a MAC-stripped v3 file
+            // so unlock runs and explicitly rejects it without modifying disk.
+            string backup = Path.Combine(vaultStoreDir, "vault.meta.bak");
+            if (TryLoadMetadataFile(backup, out var bakMeta))
+                return bakMeta!;
+
+            string primary = Path.Combine(vaultStoreDir, "vault.meta");
+            if (File.Exists(primary))
+            {
+                var peek = JsonSerializer.Deserialize<VaultMetadata>(File.ReadAllBytes(primary));
+                if (peek != null && !string.IsNullOrWhiteSpace(peek.VaultId))
+                    return peek;
+            }
+            throw;
+        }
     }
 
     private static bool TryLoadMetadataFile(string path, out VaultMetadata? meta)
     {
         meta = null;
         if (!File.Exists(path)) return false;
+        return TryLoadMetadataBytes(File.ReadAllBytes(path), out meta);
+    }
+
+    private static bool TryLoadMetadataBytes(byte[] bytes, out VaultMetadata? meta)
+    {
+        meta = null;
+        if (bytes == null || bytes.Length == 0) return false;
         try
         {
-            byte[] bytes = File.ReadAllBytes(path);
             meta = VaultCrypto.ParseVaultMetadataStrict(bytes);
             return true;
         }
@@ -1825,7 +2055,8 @@ public sealed class VaultManager : IDisposable
             {
                 byte[] existingRaw = File.ReadAllBytes(primaryPath);
                 VaultMetadata existingMeta = VaultCrypto.ParseVaultMetadataStrict(existingRaw);
-                if (string.Equals(existingMeta.MetadataMacBase64, metadata.MetadataMacBase64, StringComparison.Ordinal) &&
+                if (existingMeta.FormatVersion == metadata.FormatVersion &&
+                    string.Equals(existingMeta.MetadataMacBase64, metadata.MetadataMacBase64, StringComparison.Ordinal) &&
                     string.Equals(existingMeta.VaultId, metadata.VaultId, StringComparison.Ordinal) &&
                     string.Equals(existingMeta.OriginalFolderPath, metadata.OriginalFolderPath, StringComparison.Ordinal) &&
                     string.Equals(existingMeta.DisplayName, metadata.DisplayName, StringComparison.Ordinal) &&
@@ -1836,6 +2067,9 @@ public sealed class VaultManager : IDisposable
             }
             catch { }
         }
+
+        if (metadata.FormatVersion >= VaultCrypto.AuthenticatedFormatVersion)
+            throw new InvalidOperationException("Master key is required to sign FormatVersion 3 vault metadata.");
 
         return JsonSerializer.SerializeToUtf8Bytes(metadata, JsonOpts);
     }

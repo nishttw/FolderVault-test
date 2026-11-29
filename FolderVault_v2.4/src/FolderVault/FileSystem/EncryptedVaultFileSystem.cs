@@ -132,7 +132,11 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         }
         else
         {
-            _manifest = new VaultManifest();
+            _manifest = new VaultManifest
+            {
+                MetadataMacRequired = true,
+                MinMetadataFormatVersion = VaultCrypto.AuthenticatedFormatVersion
+            };
             EnsureRootEntry();
             SaveManifestInternal();
         }
