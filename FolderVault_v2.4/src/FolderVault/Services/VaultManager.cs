@@ -1959,14 +1959,27 @@ public sealed class VaultManager : IDisposable
                 $"Vault metadata is damaged or tampered: FormatVersion {VaultCrypto.AuthenticatedFormatVersion} requires MetadataMacBase64.");
         }
 
-        if (rawPrimary != null && TryLoadMetadataBytes(rawPrimary, out var meta))
-            return meta!;
+        Exception? lastError = null;
+        if (rawPrimary != null)
+        {
+            if (TryLoadMetadataBytes(rawPrimary, out var meta, out var priEx))
+                return meta!;
+            lastError = priEx;
+        }
 
         if (File.Exists(backup))
         {
             byte[] rawBackup = File.ReadAllBytes(backup);
-            if (TryLoadMetadataBytes(rawBackup, out var recovered))
+            if (TryLoadMetadataBytes(rawBackup, out var recovered, out var bakEx))
                 return recovered!;
+            lastError = bakEx ?? lastError;
+        }
+
+        if (lastError != null)
+        {
+            throw new InvalidDataException(
+                $"Invalid vault metadata in '{vaultStoreDir}': {lastError.Message}",
+                lastError);
         }
 
         throw new InvalidDataException($"Both vault.meta and vault.meta.bak are missing or corrupted in '{vaultStoreDir}'.");
@@ -2001,19 +2014,28 @@ public sealed class VaultManager : IDisposable
     {
         meta = null;
         if (!File.Exists(path)) return false;
-        return TryLoadMetadataBytes(File.ReadAllBytes(path), out meta);
+        return TryLoadMetadataBytes(File.ReadAllBytes(path), out meta, out _);
     }
 
-    private static bool TryLoadMetadataBytes(byte[] bytes, out VaultMetadata? meta)
+    private static bool TryLoadMetadataBytes(byte[] bytes, out VaultMetadata? meta, out Exception? error)
     {
         meta = null;
-        if (bytes == null || bytes.Length == 0) return false;
+        error = null;
+        if (bytes == null || bytes.Length == 0)
+        {
+            error = new InvalidDataException("Metadata file is empty.");
+            return false;
+        }
         try
         {
             meta = VaultCrypto.ParseVaultMetadataStrict(bytes);
             return true;
         }
-        catch { return false; }
+        catch (Exception ex)
+        {
+            error = ex;
+            return false;
+        }
     }
 
     public static void SaveVaultMetadataAtomic(string vaultStoreDir, VaultMetadata metadata, bool syncBackupToNewCommitted = true)
