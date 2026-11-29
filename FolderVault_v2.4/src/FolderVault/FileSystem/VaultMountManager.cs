@@ -89,6 +89,15 @@ public sealed class VaultMountManager : IDisposable
         session?.FileSystem.FlushAllOpenFiles();
     }
 
+    public EncryptedVaultFileSystem.FileSystemCallbackTimings? TakeAndResetFileSystemTimings(string vaultId)
+    {
+        MountedVaultSession? session;
+        lock (_lock)
+            _activeMounts.TryGetValue(vaultId, out session);
+
+        return session?.FileSystem.TakeAndResetTimings();
+    }
+
     public DateTime? GetLastActivityUtc(string vaultId)
     {
         lock (_lock)

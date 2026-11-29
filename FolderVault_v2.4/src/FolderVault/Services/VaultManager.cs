@@ -1277,6 +1277,9 @@ public sealed class VaultManager : IDisposable
         catch { return null; }
     }
 
+    public EncryptedVaultFileSystem.FileSystemCallbackTimings? TakeAndResetFileSystemTimings(string vaultId)
+        => _mountManager.TakeAndResetFileSystemTimings(vaultId);
+
     public LockAttemptResult TryLockVault(string vaultId, bool force, out int openFileHandles)
     {
         openFileHandles = 0;

@@ -44,10 +44,13 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
     private const int GroupCommitBatchMaxFiles = 512;
     private const int GroupCommitBatchMaxBytes = 4 * 1024 * 1024;
     private const int GroupWalMaxBlobBytes = 256 * 1024;
-    private const int MaxGcwalFilesBeforeCheckpoint = 64;
+    private const int MaxGcwalFilesBeforeCheckpoint = 256;
     private const int MaxGcwalBytesBeforeCheckpoint = 32 * 1024 * 1024;
 
     private readonly VaultManifest _manifest;
+    private readonly Dictionary<string, Dictionary<string, VaultEntry>> _childrenByDir = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<(string Name, VaultEntry Entry)>> _dirListingCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<Guid> _liveBlobIds = new();
     private readonly Dictionary<Guid, OpenBlobHandle> _openBlobs = new();
     private readonly HashSet<OpenFileContext> _activeContexts = new();
     private readonly HashSet<Guid> _pendingWalCleanupBlobs = new();
@@ -64,6 +67,63 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
     private bool _timerArmed;
     private bool _manifestDirty;
     private bool _disposed;
+
+    private long _createTicks, _createCalls;
+    private long _openTicks, _openCalls;
+    private long _writeTicks, _writeCalls;
+    private long _cleanupTicks, _cleanupCalls;
+    private long _closeTicks, _closeCalls;
+    private long _getSecurityByNameTicks, _getSecurityByNameCalls;
+    private long _readDirectoryTicks, _readDirectoryCalls;
+    private long _overwriteTicks, _overwriteCalls;
+    private long _groupCommitFlushTicks, _groupCommitFlushCalls;
+    private long _checkpointTicks, _checkpointCalls;
+
+    public readonly record struct CallbackTimingStat(long Calls, double ElapsedMs);
+
+    public sealed record FileSystemCallbackTimings(
+        CallbackTimingStat Create,
+        CallbackTimingStat Open,
+        CallbackTimingStat Write,
+        CallbackTimingStat Cleanup,
+        CallbackTimingStat Close,
+        CallbackTimingStat GetSecurityByName,
+        CallbackTimingStat ReadDirectory,
+        CallbackTimingStat Overwrite,
+        CallbackTimingStat GroupCommitFlush,
+        CallbackTimingStat Checkpoint);
+
+    public FileSystemCallbackTimings TakeAndResetTimings() => new(
+        Create: TakeTiming(ref _createTicks, ref _createCalls),
+        Open: TakeTiming(ref _openTicks, ref _openCalls),
+        Write: TakeTiming(ref _writeTicks, ref _writeCalls),
+        Cleanup: TakeTiming(ref _cleanupTicks, ref _cleanupCalls),
+        Close: TakeTiming(ref _closeTicks, ref _closeCalls),
+        GetSecurityByName: TakeTiming(ref _getSecurityByNameTicks, ref _getSecurityByNameCalls),
+        ReadDirectory: TakeTiming(ref _readDirectoryTicks, ref _readDirectoryCalls),
+        Overwrite: TakeTiming(ref _overwriteTicks, ref _overwriteCalls),
+        GroupCommitFlush: TakeTiming(ref _groupCommitFlushTicks, ref _groupCommitFlushCalls),
+        Checkpoint: TakeTiming(ref _checkpointTicks, ref _checkpointCalls));
+
+    private static void RecordTiming(ref long ticksField, ref long callsField, long startTimestamp)
+    {
+        Interlocked.Add(ref ticksField, Stopwatch.GetTimestamp() - startTimestamp);
+        Interlocked.Increment(ref callsField);
+    }
+
+    private static CallbackTimingStat TakeTiming(ref long ticksField, ref long callsField)
+    {
+        long ticks = Interlocked.Exchange(ref ticksField, 0);
+        long calls = Interlocked.Exchange(ref callsField, 0);
+        return new CallbackTimingStat(calls, ticks * 1000.0 / Stopwatch.Frequency);
+    }
+
+    private sealed class DirEntryNameComparer : IComparer<(string Name, VaultEntry Entry)>
+    {
+        public static readonly DirEntryNameComparer Instance = new();
+        public int Compare((string Name, VaultEntry Entry) x, (string Name, VaultEntry Entry) y)
+            => StringComparer.OrdinalIgnoreCase.Compare(x.Name, y.Name);
+    }
 
     public IReadOnlyList<RejectedGroupBatch> RejectedGroupBatches { get; private set; } = Array.Empty<RejectedGroupBatch>();
 
@@ -143,6 +203,7 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
 
         EnsureRootEntry();
         RecoverPendingJournalsInternal();
+        RebuildDirectoryIndexesLocked();
     }
 
     private void LogInfo(string message)
@@ -229,60 +290,68 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
 
     private void FlushGroupCommitLocked()
     {
-        try { _groupCommitTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); }
-        catch (ObjectDisposedException) { }
-        _timerArmed = false;
-
-        var upsertsToWrite = new List<VaultEntry>(_pendingManifestUpserts.Count);
-        foreach (var kv in _pendingManifestUpserts)
+        long swStart = Stopwatch.GetTimestamp();
+        try
         {
-            if (!kv.Value.IsDirectory && _pendingNewUnclosedBlobs.Contains(kv.Value.BlobId))
-                continue;
-            upsertsToWrite.Add(kv.Value);
-        }
+            try { _groupCommitTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); }
+            catch (ObjectDisposedException) { }
+            _timerArmed = false;
 
-        if (_pendingGcwalBlobs.Count > 0 || _pendingManifestDeletes.Count > 0 || upsertsToWrite.Count > 0)
-        {
-            string epoch = VaultGroupJournal.EnsureEpochInitialized(_manifest);
-            long seq = Math.Max(_manifest.GroupJournalLastCheckpointedSeq + 1, _manifest.GroupJournalNextSeq);
-            long batchBytes = VaultGroupJournal.WriteBatch(
-                _vaultStoreDir,
-                epoch,
-                seq,
-                _pendingGcwalBlobs,
-                _manifestKey.Bytes,
-                _vaultId,
-                _pendingManifestDeletes,
-                upsertsToWrite,
-                _manifest.NextFileIndex);
-
-            _manifest.GroupJournalNextSeq = seq + 1;
-            _highestUncheckpointedGcwalSeq = Math.Max(_highestUncheckpointedGcwalSeq, seq);
-            if (batchBytes > 0)
+            var upsertsToWrite = new List<VaultEntry>(_pendingManifestUpserts.Count);
+            foreach (var kv in _pendingManifestUpserts)
             {
-                _gcwalFileCount++;
-                _gcwalTotalBytes += batchBytes;
+                if (!kv.Value.IsDirectory && _pendingNewUnclosedBlobs.Contains(kv.Value.BlobId))
+                    continue;
+                upsertsToWrite.Add(kv.Value);
             }
 
-            foreach (var kv in _pendingGcwalBlobs)
+            if (_pendingGcwalBlobs.Count > 0 || _pendingManifestDeletes.Count > 0 || upsertsToWrite.Count > 0)
             {
-                _gcwalResidentBlobs.Add(kv.Key);
-                CryptographicOperations.ZeroMemory(kv.Value);
+                string epoch = VaultGroupJournal.EnsureEpochInitialized(_manifest);
+                long seq = Math.Max(_manifest.GroupJournalLastCheckpointedSeq + 1, _manifest.GroupJournalNextSeq);
+                long batchBytes = VaultGroupJournal.WriteBatch(
+                    _vaultStoreDir,
+                    epoch,
+                    seq,
+                    _pendingGcwalBlobs,
+                    _manifestKey.Bytes,
+                    _vaultId,
+                    _pendingManifestDeletes,
+                    upsertsToWrite,
+                    _manifest.NextFileIndex);
+
+                _manifest.GroupJournalNextSeq = seq + 1;
+                _highestUncheckpointedGcwalSeq = Math.Max(_highestUncheckpointedGcwalSeq, seq);
+                if (batchBytes > 0)
+                {
+                    _gcwalFileCount++;
+                    _gcwalTotalBytes += batchBytes;
+                }
+
+                foreach (var kv in _pendingGcwalBlobs)
+                {
+                    _gcwalResidentBlobs.Add(kv.Key);
+                    CryptographicOperations.ZeroMemory(kv.Value);
+                }
+                _pendingGcwalBlobs.Clear();
+                _pendingGcwalBytes = 0;
+
+                _pendingManifestDeletes.Clear();
+                foreach (var u in upsertsToWrite)
+                    _pendingManifestUpserts.Remove(u.VirtualPath);
+
+                CompletePendingWalCleanupBlobsLocked();
             }
-            _pendingGcwalBlobs.Clear();
-            _pendingGcwalBytes = 0;
 
-            _pendingManifestDeletes.Clear();
-            foreach (var u in upsertsToWrite)
-                _pendingManifestUpserts.Remove(u.VirtualPath);
+            _manifestDirty = false;
 
-            CompletePendingWalCleanupBlobsLocked();
+            if (_gcwalFileCount >= MaxGcwalFilesBeforeCheckpoint || _gcwalTotalBytes >= MaxGcwalBytesBeforeCheckpoint)
+                CheckpointGcwalToDiskLocked();
         }
-
-        _manifestDirty = false;
-
-        if (_gcwalFileCount >= MaxGcwalFilesBeforeCheckpoint || _gcwalTotalBytes >= MaxGcwalBytesBeforeCheckpoint)
-            CheckpointGcwalToDiskLocked();
+        finally
+        {
+            RecordTiming(ref _groupCommitFlushTicks, ref _groupCommitFlushCalls, swStart);
+        }
     }
 
     private void FlushBlobPathsParallel(List<string> blobPaths)
@@ -305,47 +374,48 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         if (_gcwalResidentBlobs.Count == 0 && _gcwalFileCount == 0)
             return;
 
-        var activeBlobIds = new HashSet<Guid>();
-        foreach (var e in _manifest.Entries.Values)
+        long swStart = Stopwatch.GetTimestamp();
+        try
         {
-            if (!e.IsDirectory && e.BlobId != Guid.Empty)
-                activeBlobIds.Add(e.BlobId);
-        }
+            var toReopenAndFlush = new List<string>();
+            foreach (Guid blobId in _gcwalResidentBlobs)
+            {
+                if (!_liveBlobIds.Contains(blobId))
+                    continue;
 
-        var toReopenAndFlush = new List<string>();
-        foreach (Guid blobId in _gcwalResidentBlobs)
+                if (_openBlobs.TryGetValue(blobId, out var openHandle))
+                {
+                    openHandle.Store.Flush();
+                    openHandle.Store.SuppressFlushOnDispose = false;
+                }
+                else
+                {
+                    string blobPath = GetBlobPath(blobId);
+                    if (File.Exists(blobPath))
+                        toReopenAndFlush.Add(blobPath);
+                }
+            }
+
+            FlushBlobPathsParallel(toReopenAndFlush);
+
+            if (_highestUncheckpointedGcwalSeq > _manifest.GroupJournalLastCheckpointedSeq)
+                _manifest.GroupJournalLastCheckpointedSeq = _highestUncheckpointedGcwalSeq;
+            if (_manifest.GroupJournalNextSeq <= _manifest.GroupJournalLastCheckpointedSeq)
+                _manifest.GroupJournalNextSeq = _manifest.GroupJournalLastCheckpointedSeq + 1;
+
+            SaveManifestInternal();
+            _pendingManifestDeletes.Clear();
+            _pendingManifestUpserts.Clear();
+
+            _gcwalResidentBlobs.Clear();
+            _gcwalFileCount = 0;
+            _gcwalTotalBytes = 0;
+            VaultGroupJournal.DeleteAppliedBatchFiles(_vaultStoreDir);
+        }
+        finally
         {
-            if (!activeBlobIds.Contains(blobId))
-                continue;
-
-            if (_openBlobs.TryGetValue(blobId, out var openHandle))
-            {
-                openHandle.Store.Flush();
-                openHandle.Store.SuppressFlushOnDispose = false;
-            }
-            else
-            {
-                string blobPath = GetBlobPath(blobId);
-                if (File.Exists(blobPath))
-                    toReopenAndFlush.Add(blobPath);
-            }
+            RecordTiming(ref _checkpointTicks, ref _checkpointCalls, swStart);
         }
-
-        FlushBlobPathsParallel(toReopenAndFlush);
-
-        if (_highestUncheckpointedGcwalSeq > _manifest.GroupJournalLastCheckpointedSeq)
-            _manifest.GroupJournalLastCheckpointedSeq = _highestUncheckpointedGcwalSeq;
-        if (_manifest.GroupJournalNextSeq <= _manifest.GroupJournalLastCheckpointedSeq)
-            _manifest.GroupJournalNextSeq = _manifest.GroupJournalLastCheckpointedSeq + 1;
-
-        SaveManifestInternal();
-        _pendingManifestDeletes.Clear();
-        _pendingManifestUpserts.Clear();
-
-        _gcwalResidentBlobs.Clear();
-        _gcwalFileCount = 0;
-        _gcwalTotalBytes = 0;
-        VaultGroupJournal.DeleteAppliedBatchFiles(_vaultStoreDir);
     }
 
     /// <summary>
@@ -486,6 +556,144 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         {
             _manifest.Entries["\\"].FileIndex = 1;
         }
+
+        if (!_childrenByDir.ContainsKey("\\"))
+            _childrenByDir["\\"] = new Dictionary<string, VaultEntry>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private void RebuildDirectoryIndexesLocked()
+    {
+        _childrenByDir.Clear();
+        _dirListingCache.Clear();
+        _liveBlobIds.Clear();
+
+        foreach (var kv in _manifest.Entries)
+        {
+            VaultEntry e = kv.Value;
+            if (e.IsDirectory)
+            {
+                if (!_childrenByDir.ContainsKey(e.VirtualPath))
+                    _childrenByDir[e.VirtualPath] = new Dictionary<string, VaultEntry>(StringComparer.OrdinalIgnoreCase);
+            }
+            else if (e.BlobId != Guid.Empty)
+            {
+                _liveBlobIds.Add(e.BlobId);
+            }
+
+            if (e.VirtualPath == "\\")
+                continue;
+
+            string parent = GetParentPath(e.VirtualPath);
+            if (!_childrenByDir.TryGetValue(parent, out var siblings))
+            {
+                siblings = new Dictionary<string, VaultEntry>(StringComparer.OrdinalIgnoreCase);
+                _childrenByDir[parent] = siblings;
+            }
+            siblings[GetFileName(e.VirtualPath)] = e;
+        }
+
+        if (!_childrenByDir.ContainsKey("\\"))
+            _childrenByDir["\\"] = new Dictionary<string, VaultEntry>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private void AddManifestEntryLocked(VaultEntry entry)
+    {
+        _manifest.Entries[entry.VirtualPath] = entry;
+        if (entry.IsDirectory)
+        {
+            if (!_childrenByDir.ContainsKey(entry.VirtualPath))
+                _childrenByDir[entry.VirtualPath] = new Dictionary<string, VaultEntry>(StringComparer.OrdinalIgnoreCase);
+            _dirListingCache.Remove(entry.VirtualPath);
+        }
+        else if (entry.BlobId != Guid.Empty)
+        {
+            _liveBlobIds.Add(entry.BlobId);
+        }
+
+        if (entry.VirtualPath != "\\")
+        {
+            string parent = GetParentPath(entry.VirtualPath);
+            if (!_childrenByDir.TryGetValue(parent, out var siblings))
+            {
+                siblings = new Dictionary<string, VaultEntry>(StringComparer.OrdinalIgnoreCase);
+                _childrenByDir[parent] = siblings;
+            }
+            siblings[GetFileName(entry.VirtualPath)] = entry;
+            _dirListingCache.Remove(parent);
+        }
+    }
+
+    private void RemoveManifestEntryLocked(string virtualPath)
+    {
+        if (!_manifest.Entries.Remove(virtualPath, out var removed))
+            return;
+
+        if (removed.IsDirectory)
+        {
+            _childrenByDir.Remove(virtualPath);
+            _dirListingCache.Remove(virtualPath);
+        }
+        else if (removed.BlobId != Guid.Empty)
+        {
+            _liveBlobIds.Remove(removed.BlobId);
+        }
+
+        if (virtualPath != "\\")
+        {
+            string parent = GetParentPath(virtualPath);
+            if (_childrenByDir.TryGetValue(parent, out var siblings))
+                siblings.Remove(GetFileName(virtualPath));
+            _dirListingCache.Remove(parent);
+        }
+    }
+
+    private bool HasChildrenLocked(string dirPath)
+        => _childrenByDir.TryGetValue(dirPath, out var children) && children.Count > 0;
+
+    private List<(string OldPath, VaultEntry Entry)> CollectSubtreeEntriesLocked(string dirPath, VaultEntry rootEntry)
+    {
+        var result = new List<(string OldPath, VaultEntry Entry)> { (dirPath, rootEntry) };
+        var stack = new Stack<string>();
+        stack.Push(dirPath);
+        while (stack.Count > 0)
+        {
+            string currentDir = stack.Pop();
+            if (!_childrenByDir.TryGetValue(currentDir, out var children))
+                continue;
+            foreach (var child in children.Values)
+            {
+                result.Add((child.VirtualPath, child));
+                if (child.IsDirectory)
+                    stack.Push(child.VirtualPath);
+            }
+        }
+        return result;
+    }
+
+    private List<(string Name, VaultEntry Entry)> GetSortedDirectoryListingLocked(string dirPath, VaultEntry dirEntry)
+    {
+        if (_dirListingCache.TryGetValue(dirPath, out var cached))
+            return cached;
+
+        _childrenByDir.TryGetValue(dirPath, out var children);
+        int extra = dirPath != "\\" ? 2 : 0;
+        var items = new List<(string Name, VaultEntry Entry)>((children?.Count ?? 0) + extra);
+        if (dirPath != "\\")
+        {
+            items.Add((".", dirEntry));
+            string parentPath = GetParentPath(dirPath);
+            items.Add(("..", _manifest.Entries.GetValueOrDefault(parentPath, dirEntry)));
+        }
+
+        if (children != null)
+        {
+            foreach (var kv in children)
+                items.Add((kv.Key, kv.Value));
+        }
+
+        items.Sort(DirEntryNameComparer.Instance);
+        _dirListingCache[dirPath] = items;
+        return items;
     }
 
     private static byte[] BuildCurrentUserSecurityDescriptor()
@@ -727,25 +935,33 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
 
     public override Int32 GetSecurityByName(String FileName, out UInt32 FileAttributes, ref Byte[] SecurityDescriptor)
     {
-        TouchActivity();
-        lock (_fsLock)
+        long swStart = Stopwatch.GetTimestamp();
+        try
         {
-            FileAttributes = 0;
-            if (!TryNormalizePath(FileName, out string norm))
-                return STATUS_OBJECT_NAME_INVALID;
-
-            if (!_manifest.Entries.TryGetValue(norm, out var entry))
+            TouchActivity();
+            lock (_fsLock)
             {
-                string parent = GetParentPath(norm);
-                return _manifest.Entries.ContainsKey(parent)
-                    ? STATUS_OBJECT_NAME_NOT_FOUND
-                    : STATUS_OBJECT_PATH_NOT_FOUND;
-            }
+                FileAttributes = 0;
+                if (!TryNormalizePath(FileName, out string norm))
+                    return STATUS_OBJECT_NAME_INVALID;
 
-            FileAttributes = entry.FileAttributes | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
-            if (SecurityDescriptor != null)
-                SecurityDescriptor = _defaultSecurityDescriptor;
-            return STATUS_SUCCESS;
+                if (!_manifest.Entries.TryGetValue(norm, out var entry))
+                {
+                    string parent = GetParentPath(norm);
+                    return _manifest.Entries.ContainsKey(parent)
+                        ? STATUS_OBJECT_NAME_NOT_FOUND
+                        : STATUS_OBJECT_PATH_NOT_FOUND;
+                }
+
+                FileAttributes = entry.FileAttributes | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+                if (SecurityDescriptor != null)
+                    SecurityDescriptor = _defaultSecurityDescriptor;
+                return STATUS_SUCCESS;
+            }
+        }
+        finally
+        {
+            RecordTiming(ref _getSecurityByNameTicks, ref _getSecurityByNameCalls, swStart);
         }
     }
 
@@ -761,74 +977,82 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         out FspFileInfo FileInfo,
         out String NormalizedName)
     {
-        TouchActivity();
-        lock (_fsLock)
+        long swStart = Stopwatch.GetTimestamp();
+        try
         {
-            FileNode = null!;
-            FileDesc = null!;
-            FileInfo = default;
-            NormalizedName = null!;
-
-            if (!TryNormalizePath(FileName, out string norm))
-                return STATUS_OBJECT_NAME_INVALID;
-            if (_manifest.Entries.ContainsKey(norm))
-                return STATUS_OBJECT_NAME_COLLISION;
-
-            string parent = GetParentPath(norm);
-            if (!_manifest.Entries.TryGetValue(parent, out var parentEntry) || !parentEntry.IsDirectory)
-                return STATUS_OBJECT_PATH_NOT_FOUND;
-
-            bool isDir = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
-            long now = DateTime.UtcNow.ToFileTimeUtc();
-
-            uint attrs = isDir
-                ? (FileAttributes | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)
-                : (((FileAttributes & ~FILE_ATTRIBUTE_DIRECTORY) == 0 ? FILE_ATTRIBUTE_ARCHIVE : (FileAttributes & ~FILE_ATTRIBUTE_DIRECTORY)) | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
-
-            var entry = new VaultEntry
+            TouchActivity();
+            lock (_fsLock)
             {
-                VirtualPath = norm,
-                IsDirectory = isDir,
-                BlobId = isDir ? Guid.Empty : Guid.NewGuid(),
-                FileIndex = _manifest.AllocateFileIndex(),
-                PlaintextSize = 0,
-                FileAttributes = attrs,
-                CreationTimeUtcFileTime = now,
-                LastAccessTimeUtcFileTime = now,
-                LastWriteTimeUtcFileTime = now,
-                ChangeTimeUtcFileTime = now
-            };
+                FileNode = null!;
+                FileDesc = null!;
+                FileInfo = default;
+                NormalizedName = null!;
 
-            if (!isDir)
-            {
-                AcquireBlob(entry.BlobId, createNew: true, entry: entry);
-                _pendingNewUnclosedBlobs.Add(entry.BlobId);
+                if (!TryNormalizePath(FileName, out string norm))
+                    return STATUS_OBJECT_NAME_INVALID;
+                if (_manifest.Entries.ContainsKey(norm))
+                    return STATUS_OBJECT_NAME_COLLISION;
+
+                string parent = GetParentPath(norm);
+                if (!_manifest.Entries.TryGetValue(parent, out var parentEntry) || !parentEntry.IsDirectory)
+                    return STATUS_OBJECT_PATH_NOT_FOUND;
+
+                bool isDir = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
+                long now = DateTime.UtcNow.ToFileTimeUtc();
+
+                uint attrs = isDir
+                    ? (FileAttributes | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)
+                    : (((FileAttributes & ~FILE_ATTRIBUTE_DIRECTORY) == 0 ? FILE_ATTRIBUTE_ARCHIVE : (FileAttributes & ~FILE_ATTRIBUTE_DIRECTORY)) | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
+
+                var entry = new VaultEntry
+                {
+                    VirtualPath = norm,
+                    IsDirectory = isDir,
+                    BlobId = isDir ? Guid.Empty : Guid.NewGuid(),
+                    FileIndex = _manifest.AllocateFileIndex(),
+                    PlaintextSize = 0,
+                    FileAttributes = attrs,
+                    CreationTimeUtcFileTime = now,
+                    LastAccessTimeUtcFileTime = now,
+                    LastWriteTimeUtcFileTime = now,
+                    ChangeTimeUtcFileTime = now
+                };
+
+                if (!isDir)
+                {
+                    AcquireBlob(entry.BlobId, createNew: true, entry: entry);
+                    _pendingNewUnclosedBlobs.Add(entry.BlobId);
+                }
+
+                AddManifestEntryLocked(entry);
+                parentEntry.LastWriteTimeUtcFileTime = now;
+                RecordManifestUpsertLocked(parentEntry);
+                if (isDir)
+                {
+                    RecordManifestUpsertLocked(entry);
+                    _manifestDirty = true;
+                    ArmGroupCommitTimerLocked();
+                }
+
+                var ctx = new OpenFileContext
+                {
+                    VirtualPath = norm,
+                    IsDirectory = isDir,
+                    BlobId = entry.BlobId,
+                    DeleteOnClose = (CreateOptions & FILE_DELETE_ON_CLOSE) != 0
+                };
+                _activeContexts.Add(ctx);
+
+                FileNode = ctx;
+                FileDesc = ctx;
+                NormalizedName = norm;
+                FillFileInfo(entry, out FileInfo);
+                return STATUS_SUCCESS;
             }
-
-            _manifest.Entries[norm] = entry;
-            parentEntry.LastWriteTimeUtcFileTime = now;
-            RecordManifestUpsertLocked(parentEntry);
-            if (isDir)
-            {
-                RecordManifestUpsertLocked(entry);
-                _manifestDirty = true;
-                ArmGroupCommitTimerLocked();
-            }
-
-            var ctx = new OpenFileContext
-            {
-                VirtualPath = norm,
-                IsDirectory = isDir,
-                BlobId = entry.BlobId,
-                DeleteOnClose = (CreateOptions & FILE_DELETE_ON_CLOSE) != 0
-            };
-            _activeContexts.Add(ctx);
-
-            FileNode = ctx;
-            FileDesc = ctx;
-            NormalizedName = norm;
-            FillFileInfo(entry, out FileInfo);
-            return STATUS_SUCCESS;
+        }
+        finally
+        {
+            RecordTiming(ref _createTicks, ref _createCalls, swStart);
         }
     }
 
@@ -841,41 +1065,49 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         out FspFileInfo FileInfo,
         out String NormalizedName)
     {
-        TouchActivity();
-        lock (_fsLock)
+        long swStart = Stopwatch.GetTimestamp();
+        try
         {
-            FileNode = null!;
-            FileDesc = null!;
-            FileInfo = default;
-            NormalizedName = null!;
-
-            if (!TryNormalizePath(FileName, out string norm))
-                return STATUS_OBJECT_NAME_INVALID;
-            if (!_manifest.Entries.TryGetValue(norm, out var entry))
-                return STATUS_OBJECT_NAME_NOT_FOUND;
-
-            if ((CreateOptions & FILE_DIRECTORY_FILE) != 0 && !entry.IsDirectory)
-                return STATUS_NOT_A_DIRECTORY;
-            if ((CreateOptions & FILE_NON_DIRECTORY_FILE) != 0 && entry.IsDirectory)
-                return STATUS_FILE_IS_A_DIRECTORY;
-
-            if (!entry.IsDirectory)
-                AcquireBlob(entry.BlobId, createNew: false, entry: entry);
-
-            var ctx = new OpenFileContext
+            TouchActivity();
+            lock (_fsLock)
             {
-                VirtualPath = entry.VirtualPath,
-                IsDirectory = entry.IsDirectory,
-                BlobId = entry.BlobId,
-                DeleteOnClose = (CreateOptions & FILE_DELETE_ON_CLOSE) != 0
-            };
-            _activeContexts.Add(ctx);
+                FileNode = null!;
+                FileDesc = null!;
+                FileInfo = default;
+                NormalizedName = null!;
 
-            FileNode = ctx;
-            FileDesc = ctx;
-            NormalizedName = entry.VirtualPath;
-            FillFileInfo(entry, out FileInfo);
-            return STATUS_SUCCESS;
+                if (!TryNormalizePath(FileName, out string norm))
+                    return STATUS_OBJECT_NAME_INVALID;
+                if (!_manifest.Entries.TryGetValue(norm, out var entry))
+                    return STATUS_OBJECT_NAME_NOT_FOUND;
+
+                if ((CreateOptions & FILE_DIRECTORY_FILE) != 0 && !entry.IsDirectory)
+                    return STATUS_NOT_A_DIRECTORY;
+                if ((CreateOptions & FILE_NON_DIRECTORY_FILE) != 0 && entry.IsDirectory)
+                    return STATUS_FILE_IS_A_DIRECTORY;
+
+                if (!entry.IsDirectory)
+                    AcquireBlob(entry.BlobId, createNew: false, entry: entry);
+
+                var ctx = new OpenFileContext
+                {
+                    VirtualPath = entry.VirtualPath,
+                    IsDirectory = entry.IsDirectory,
+                    BlobId = entry.BlobId,
+                    DeleteOnClose = (CreateOptions & FILE_DELETE_ON_CLOSE) != 0
+                };
+                _activeContexts.Add(ctx);
+
+                FileNode = ctx;
+                FileDesc = ctx;
+                NormalizedName = entry.VirtualPath;
+                FillFileInfo(entry, out FileInfo);
+                return STATUS_SUCCESS;
+            }
+        }
+        finally
+        {
+            RecordTiming(ref _openTicks, ref _openCalls, swStart);
         }
     }
 
@@ -887,43 +1119,51 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         UInt64 AllocationSize,
         out FspFileInfo FileInfo)
     {
-        TouchActivity();
-        lock (_fsLock)
+        long swStart = Stopwatch.GetTimestamp();
+        try
         {
-            var ctx = (OpenFileContext)FileDesc;
-            FileInfo = default;
-            if (!_manifest.Entries.TryGetValue(ctx.VirtualPath, out var entry))
-                return STATUS_OBJECT_NAME_NOT_FOUND;
-            if (entry.IsDirectory)
-                return STATUS_FILE_IS_A_DIRECTORY;
-
-            if (_gcwalResidentBlobs.Contains(entry.BlobId))
-                CheckpointGcwalToDiskLocked();
-            _pendingNewUnclosedBlobs.Remove(entry.BlobId);
-            RemovePendingGcwalBlobLocked(entry.BlobId);
-
-            OpenBlobHandle? handle = null;
-            if (_openBlobs.TryGetValue(entry.BlobId, out handle))
+            TouchActivity();
+            lock (_fsLock)
             {
-                handle.Store.SuppressFlushOnDispose = false;
-                handle.Store.SetLength(0, deferWalCleanup: true);
+                var ctx = (OpenFileContext)FileDesc;
+                FileInfo = default;
+                if (!_manifest.Entries.TryGetValue(ctx.VirtualPath, out var entry))
+                    return STATUS_OBJECT_NAME_NOT_FOUND;
+                if (entry.IsDirectory)
+                    return STATUS_FILE_IS_A_DIRECTORY;
+
+                if (_gcwalResidentBlobs.Contains(entry.BlobId))
+                    CheckpointGcwalToDiskLocked();
+                _pendingNewUnclosedBlobs.Remove(entry.BlobId);
+                RemovePendingGcwalBlobLocked(entry.BlobId);
+
+                OpenBlobHandle? handle = null;
+                if (_openBlobs.TryGetValue(entry.BlobId, out handle))
+                {
+                    handle.Store.SuppressFlushOnDispose = false;
+                    handle.Store.SetLength(0, deferWalCleanup: true);
+                }
+
+                long now = DateTime.UtcNow.ToFileTimeUtc();
+                entry.PlaintextSize = 0;
+                entry.FileAttributes = (ReplaceFileAttributes
+                    ? (FileAttributes | FILE_ATTRIBUTE_ARCHIVE)
+                    : (entry.FileAttributes | FileAttributes | FILE_ATTRIBUTE_ARCHIVE)) | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+                entry.LastWriteTimeUtcFileTime = now;
+                entry.ChangeTimeUtcFileTime = now;
+                ctx.Modified = true;
+                RecordManifestUpsertLocked(entry);
+                _manifestDirty = true;
+                FlushGroupCommitLocked();
+                handle?.Store.CompletePendingWalCleanup();
+
+                FillFileInfo(entry, out FileInfo);
+                return STATUS_SUCCESS;
             }
-
-            long now = DateTime.UtcNow.ToFileTimeUtc();
-            entry.PlaintextSize = 0;
-            entry.FileAttributes = (ReplaceFileAttributes
-                ? (FileAttributes | FILE_ATTRIBUTE_ARCHIVE)
-                : (entry.FileAttributes | FileAttributes | FILE_ATTRIBUTE_ARCHIVE)) | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
-            entry.LastWriteTimeUtcFileTime = now;
-            entry.ChangeTimeUtcFileTime = now;
-            ctx.Modified = true;
-            RecordManifestUpsertLocked(entry);
-            _manifestDirty = true;
-            FlushGroupCommitLocked();
-            handle?.Store.CompletePendingWalCleanup();
-
-            FillFileInfo(entry, out FileInfo);
-            return STATUS_SUCCESS;
+        }
+        finally
+        {
+            RecordTiming(ref _overwriteTicks, ref _overwriteCalls, swStart);
         }
     }
 
@@ -972,74 +1212,85 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         out UInt32 BytesTransferred,
         out FspFileInfo FileInfo)
     {
-        TouchActivity();
-        lock (_fsLock)
+        long swStart = Stopwatch.GetTimestamp();
+        try
         {
-            BytesTransferred = 0;
-            FileInfo = default;
-            var ctx = (OpenFileContext)FileDesc;
-            if (ctx.IsDirectory) return STATUS_FILE_IS_A_DIRECTORY;
-            if (!_openBlobs.TryGetValue(ctx.BlobId, out var handle) ||
-                !_manifest.Entries.TryGetValue(ctx.VirtualPath, out var entry))
-                return STATUS_INVALID_HANDLE;
-
-            long writeOffset = WriteToEndOfFile ? handle.Store.LogicalLength : (long)Offset;
-            long writeLen = Length;
-
-            if (ConstrainedIo)
+            TouchActivity();
+            lock (_fsLock)
             {
-                if (writeOffset >= handle.Store.LogicalLength)
+                BytesTransferred = 0;
+                FileInfo = default;
+                var ctx = (OpenFileContext)FileDesc;
+                if (ctx.IsDirectory) return STATUS_FILE_IS_A_DIRECTORY;
+                if (!_openBlobs.TryGetValue(ctx.BlobId, out var handle) ||
+                    !_manifest.Entries.TryGetValue(ctx.VirtualPath, out var entry))
+                    return STATUS_INVALID_HANDLE;
+
+                long writeOffset = WriteToEndOfFile ? handle.Store.LogicalLength : (long)Offset;
+                long writeLen = Length;
+
+                if (ConstrainedIo)
+                {
+                    if (writeOffset >= handle.Store.LogicalLength)
+                    {
+                        FillFileInfo(entry, out FileInfo);
+                        return STATUS_SUCCESS;
+                    }
+                    if (writeOffset + writeLen > handle.Store.LogicalLength)
+                        writeLen = handle.Store.LogicalLength - writeOffset;
+                }
+
+                if (writeLen <= 0)
                 {
                     FillFileInfo(entry, out FileInfo);
                     return STATUS_SUCCESS;
                 }
-                if (writeOffset + writeLen > handle.Store.LogicalLength)
-                    writeLen = handle.Store.LogicalLength - writeOffset;
-            }
 
-            if (writeLen <= 0)
-            {
+                bool isUnclosedNew = _pendingNewUnclosedBlobs.Contains(entry.BlobId);
+                long projectedLen = Math.Max(handle.Store.LogicalLength, writeOffset + writeLen);
+                bool inSmallGcwalScope = _pendingGcwalBlobs.ContainsKey(entry.BlobId) || _gcwalResidentBlobs.Contains(entry.BlobId);
+
+                int writeLenInt = (int)writeLen;
+                bool useDeferredWrite = isUnclosedNew || (inSmallGcwalScope && projectedLen <= GroupWalMaxBlobBytes);
+                bool willExtend = (writeOffset + writeLen) > handle.Store.LogicalLength;
+                byte[] temp = ArrayPool<byte>.Shared.Rent(writeLenInt);
+                try
+                {
+                    Marshal.Copy(Buffer, temp, 0, writeLenInt);
+                    ReadOnlySpan<byte> payloadSpan = temp.AsSpan(0, writeLenInt);
+                    int written = useDeferredWrite
+                        ? handle.Store.WriteDeferred(writeOffset, payloadSpan)
+                        : handle.Store.Write(writeOffset, payloadSpan, deferWalCleanup: willExtend);
+                    BytesTransferred = (uint)written;
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(temp.AsSpan(0, writeLenInt));
+                    ArrayPool<byte>.Shared.Return(temp);
+                }
+
+                if (!useDeferredWrite && willExtend)
+                    _pendingWalCleanupBlobs.Add(entry.BlobId);
+
+                long now = DateTime.UtcNow.ToFileTimeUtc();
+                entry.PlaintextSize = handle.Store.LogicalLength;
+                entry.LastWriteTimeUtcFileTime = now;
+                entry.ChangeTimeUtcFileTime = now;
+                ctx.Modified = true;
+                if (!isUnclosedNew && !inSmallGcwalScope)
+                {
+                    RecordManifestUpsertLocked(entry);
+                    _manifestDirty = true;
+                    ArmGroupCommitTimerLocked();
+                }
+
                 FillFileInfo(entry, out FileInfo);
                 return STATUS_SUCCESS;
             }
-
-            bool isUnclosedNew = _pendingNewUnclosedBlobs.Contains(entry.BlobId);
-            long projectedLen = Math.Max(handle.Store.LogicalLength, writeOffset + writeLen);
-            bool inSmallGcwalScope = _pendingGcwalBlobs.ContainsKey(entry.BlobId) || _gcwalResidentBlobs.Contains(entry.BlobId);
-
-            bool useDeferredWrite = isUnclosedNew || (inSmallGcwalScope && projectedLen <= GroupWalMaxBlobBytes);
-            bool willExtend = (writeOffset + writeLen) > handle.Store.LogicalLength;
-            byte[] temp = new byte[writeLen];
-            try
-            {
-                Marshal.Copy(Buffer, temp, 0, (int)writeLen);
-                int written = useDeferredWrite
-                    ? handle.Store.WriteDeferred(writeOffset, temp)
-                    : handle.Store.Write(writeOffset, temp, deferWalCleanup: willExtend);
-                BytesTransferred = (uint)written;
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(temp);
-            }
-
-            if (!useDeferredWrite && willExtend)
-                _pendingWalCleanupBlobs.Add(entry.BlobId);
-
-            long now = DateTime.UtcNow.ToFileTimeUtc();
-            entry.PlaintextSize = handle.Store.LogicalLength;
-            entry.LastWriteTimeUtcFileTime = now;
-            entry.ChangeTimeUtcFileTime = now;
-            ctx.Modified = true;
-            if (!isUnclosedNew && !inSmallGcwalScope)
-            {
-                RecordManifestUpsertLocked(entry);
-                _manifestDirty = true;
-                ArmGroupCommitTimerLocked();
-            }
-
-            FillFileInfo(entry, out FileInfo);
-            return STATUS_SUCCESS;
+        }
+        finally
+        {
+            RecordTiming(ref _writeTicks, ref _writeCalls, swStart);
         }
     }
 
@@ -1182,12 +1433,8 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             if (!_manifest.Entries.TryGetValue(norm, out var entry))
                 return STATUS_OBJECT_NAME_NOT_FOUND;
 
-            if (entry.IsDirectory)
-            {
-                string prefix = norm + "\\";
-                if (_manifest.Entries.Keys.Any(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
-                    return STATUS_DIRECTORY_NOT_EMPTY;
-            }
+            if (entry.IsDirectory && HasChildrenLocked(norm))
+                return STATUS_DIRECTORY_NOT_EMPTY;
 
             return STATUS_SUCCESS;
         }
@@ -1243,7 +1490,7 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
                 if (!ReplaceIfExists) return STATUS_OBJECT_NAME_COLLISION;
                 if (existingTarget.IsDirectory) return STATUS_ACCESS_DENIED;
 
-                _manifest.Entries.Remove(newNorm);
+                RemoveManifestEntryLocked(newNorm);
                 RecordManifestDeleteLocked(newNorm);
                 if (existingTarget.BlobId != Guid.Empty)
                 {
@@ -1259,24 +1506,21 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             string oldPrefix = oldNorm + "\\";
             if (entry.IsDirectory)
             {
-                var toMove = _manifest.Entries
-                    .Where(kv => kv.Key.Equals(oldNorm, StringComparison.OrdinalIgnoreCase) ||
-                                 kv.Key.StartsWith(oldPrefix, StringComparison.OrdinalIgnoreCase))
-                    .ToList();
+                var toMove = CollectSubtreeEntriesLocked(oldNorm, entry);
 
-                foreach (var kv in toMove)
+                foreach (var item in toMove)
                 {
-                    _manifest.Entries.Remove(kv.Key);
-                    RecordManifestDeleteLocked(kv.Key);
+                    RemoveManifestEntryLocked(item.OldPath);
+                    RecordManifestDeleteLocked(item.OldPath);
                 }
-                foreach (var kv in toMove)
+                foreach (var item in toMove)
                 {
-                    string updatedPath = kv.Key.Equals(oldNorm, StringComparison.OrdinalIgnoreCase)
+                    string updatedPath = item.OldPath.Equals(oldNorm, StringComparison.OrdinalIgnoreCase)
                         ? newNorm
-                        : newNorm + kv.Key[oldNorm.Length..];
-                    kv.Value.VirtualPath = updatedPath;
-                    _manifest.Entries[updatedPath] = kv.Value;
-                    RecordManifestUpsertLocked(kv.Value);
+                        : newNorm + item.OldPath[oldNorm.Length..];
+                    item.Entry.VirtualPath = updatedPath;
+                    AddManifestEntryLocked(item.Entry);
+                    RecordManifestUpsertLocked(item.Entry);
                 }
 
                 foreach (var openCtx in _activeContexts)
@@ -1289,10 +1533,10 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             }
             else
             {
-                _manifest.Entries.Remove(oldNorm);
+                RemoveManifestEntryLocked(oldNorm);
                 RecordManifestDeleteLocked(oldNorm);
                 entry.VirtualPath = newNorm;
-                _manifest.Entries[newNorm] = entry;
+                AddManifestEntryLocked(entry);
                 RecordManifestUpsertLocked(entry);
 
                 foreach (var openCtx in _activeContexts)
@@ -1319,136 +1563,151 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
 
     public override void Cleanup(Object FileNode, Object FileDesc, String FileName, UInt32 Flags)
     {
-        TouchActivity();
-        lock (_fsLock)
+        long swStart = Stopwatch.GetTimestamp();
+        try
         {
-            var ctx = (OpenFileContext)FileDesc;
-            // Mark cleaned up when the app closes its handle; Windows may delay Close() for cache teardown.
-            ctx.CleanedUp = true;
-            if ((Flags & FSP_CLEANUP_DELETE) != 0 || ctx.DeleteOnClose)
+            TouchActivity();
+            lock (_fsLock)
             {
-                if (_manifest.Entries.TryGetValue(ctx.VirtualPath, out var entry))
+                var ctx = (OpenFileContext)FileDesc;
+                // Mark cleaned up when the app closes its handle; Windows may delay Close() for cache teardown.
+                ctx.CleanedUp = true;
+                if ((Flags & FSP_CLEANUP_DELETE) != 0 || ctx.DeleteOnClose)
                 {
-                    if (!entry.IsDirectory ||
-                        !_manifest.Entries.Keys.Any(k => k.StartsWith(ctx.VirtualPath + "\\", StringComparison.OrdinalIgnoreCase)))
+                    if (_manifest.Entries.TryGetValue(ctx.VirtualPath, out var entry))
                     {
-                        _manifest.Entries.Remove(ctx.VirtualPath);
-                        RecordManifestDeleteLocked(ctx.VirtualPath);
-                        if (!entry.IsDirectory && ctx.BlobId != Guid.Empty)
+                        if (!entry.IsDirectory || !HasChildrenLocked(ctx.VirtualPath))
                         {
-                            Guid idToRelease = ctx.BlobId;
-                            _pendingWalCleanupBlobs.Remove(idToRelease);
-                            _pendingNewUnclosedBlobs.Remove(idToRelease);
-                            RemovePendingGcwalBlobLocked(idToRelease);
-                            try { ReleaseBlob(idToRelease, markForDelete: true); }
-                            finally { ctx.BlobId = Guid.Empty; }
-                        }
-                        _manifestDirty = true;
-                        FlushGroupCommitLocked();
-                    }
-                }
-                return;
-            }
-
-            bool wasUnclosedNew = !ctx.IsDirectory && ctx.BlobId != Guid.Empty && _pendingNewUnclosedBlobs.Remove(ctx.BlobId);
-            bool changed = ctx.Modified || wasUnclosedNew;
-
-            if (_manifest.Entries.TryGetValue(ctx.VirtualPath, out var modEntry))
-            {
-                long now = DateTime.UtcNow.ToFileTimeUtc();
-                if ((Flags & FSP_CLEANUP_SET_ARCHIVE_BIT) != 0 && !modEntry.IsDirectory)
-                {
-                    modEntry.FileAttributes |= FILE_ATTRIBUTE_ARCHIVE;
-                    changed = true;
-                }
-                if ((Flags & FSP_CLEANUP_SET_LAST_ACCESS_TIME) != 0)
-                {
-                    modEntry.LastAccessTimeUtcFileTime = now;
-                    changed = true;
-                }
-                if ((Flags & FSP_CLEANUP_SET_LAST_WRITE_TIME) != 0)
-                {
-                    modEntry.LastWriteTimeUtcFileTime = now;
-                    changed = true;
-                }
-                if ((Flags & FSP_CLEANUP_SET_CHANGE_TIME) != 0)
-                {
-                    modEntry.ChangeTimeUtcFileTime = now;
-                    changed = true;
-                }
-                if (changed)
-                    RecordManifestUpsertLocked(modEntry);
-            }
-
-            if (!ctx.IsDirectory && ctx.BlobId != Guid.Empty && changed)
-            {
-                _openBlobs.TryGetValue(ctx.BlobId, out var handle);
-                bool canStageInGcwal = handle != null &&
-                    (wasUnclosedNew || _pendingGcwalBlobs.ContainsKey(ctx.BlobId) || _gcwalResidentBlobs.Contains(ctx.BlobId));
-
-                if (canStageInGcwal)
-                {
-                    byte[]? rawFvb = handle!.Store.SnapshotRawBytesIfAtMost(GroupWalMaxBlobBytes);
-                    if (rawFvb != null)
-                    {
-                        handle.Store.SuppressFlushOnDispose = true;
-                        SetPendingGcwalBlobLocked(ctx.BlobId, rawFvb);
-                        _manifestDirty = true;
-                        if (_pendingGcwalBlobs.Count >= GroupCommitBatchMaxFiles || _pendingGcwalBytes >= GroupCommitBatchMaxBytes)
+                            RemoveManifestEntryLocked(ctx.VirtualPath);
+                            RecordManifestDeleteLocked(ctx.VirtualPath);
+                            if (!entry.IsDirectory && ctx.BlobId != Guid.Empty)
+                            {
+                                Guid idToRelease = ctx.BlobId;
+                                _pendingWalCleanupBlobs.Remove(idToRelease);
+                                _pendingNewUnclosedBlobs.Remove(idToRelease);
+                                RemovePendingGcwalBlobLocked(idToRelease);
+                                try { ReleaseBlob(idToRelease, markForDelete: true); }
+                                finally { ctx.BlobId = Guid.Empty; }
+                            }
+                            _manifestDirty = true;
                             FlushGroupCommitLocked();
-                        else
-                            ArmGroupCommitTimerLocked();
-                        return;
+                        }
                     }
-
-                    bool wasResident = _gcwalResidentBlobs.Contains(ctx.BlobId);
-                    RemovePendingGcwalBlobLocked(ctx.BlobId);
-                    handle.Store.SuppressFlushOnDispose = false;
-                    handle.Store.Flush();
-                    _manifestDirty = true;
-                    if (wasResident)
-                        CheckpointGcwalToDiskLocked();
-                    else
-                        FlushGroupCommitLocked();
                     return;
                 }
 
-                if (handle != null)
-                    handle.Store.SuppressFlushOnDispose = false;
-                _manifestDirty = true;
-                ArmGroupCommitTimerLocked();
-                return;
-            }
+                bool wasUnclosedNew = !ctx.IsDirectory && ctx.BlobId != Guid.Empty && _pendingNewUnclosedBlobs.Remove(ctx.BlobId);
+                bool changed = ctx.Modified || wasUnclosedNew;
 
-            if (changed)
-            {
-                _manifestDirty = true;
-                ArmGroupCommitTimerLocked();
+                if (_manifest.Entries.TryGetValue(ctx.VirtualPath, out var modEntry))
+                {
+                    long now = DateTime.UtcNow.ToFileTimeUtc();
+                    if ((Flags & FSP_CLEANUP_SET_ARCHIVE_BIT) != 0 && !modEntry.IsDirectory)
+                    {
+                        modEntry.FileAttributes |= FILE_ATTRIBUTE_ARCHIVE;
+                        changed = true;
+                    }
+                    if ((Flags & FSP_CLEANUP_SET_LAST_ACCESS_TIME) != 0)
+                    {
+                        modEntry.LastAccessTimeUtcFileTime = now;
+                        changed = true;
+                    }
+                    if ((Flags & FSP_CLEANUP_SET_LAST_WRITE_TIME) != 0)
+                    {
+                        modEntry.LastWriteTimeUtcFileTime = now;
+                        changed = true;
+                    }
+                    if ((Flags & FSP_CLEANUP_SET_CHANGE_TIME) != 0)
+                    {
+                        modEntry.ChangeTimeUtcFileTime = now;
+                        changed = true;
+                    }
+                    if (changed)
+                        RecordManifestUpsertLocked(modEntry);
+                }
+
+                if (!ctx.IsDirectory && ctx.BlobId != Guid.Empty && changed)
+                {
+                    _openBlobs.TryGetValue(ctx.BlobId, out var handle);
+                    bool canStageInGcwal = handle != null &&
+                        (wasUnclosedNew || _pendingGcwalBlobs.ContainsKey(ctx.BlobId) || _gcwalResidentBlobs.Contains(ctx.BlobId));
+
+                    if (canStageInGcwal)
+                    {
+                        byte[]? rawFvb = handle!.Store.SnapshotRawBytesIfAtMost(GroupWalMaxBlobBytes);
+                        if (rawFvb != null)
+                        {
+                            handle.Store.SuppressFlushOnDispose = true;
+                            SetPendingGcwalBlobLocked(ctx.BlobId, rawFvb);
+                            _manifestDirty = true;
+                            if (_pendingGcwalBlobs.Count >= GroupCommitBatchMaxFiles || _pendingGcwalBytes >= GroupCommitBatchMaxBytes)
+                                FlushGroupCommitLocked();
+                            else
+                                ArmGroupCommitTimerLocked();
+                            return;
+                        }
+
+                        bool wasResident = _gcwalResidentBlobs.Contains(ctx.BlobId);
+                        RemovePendingGcwalBlobLocked(ctx.BlobId);
+                        handle.Store.SuppressFlushOnDispose = false;
+                        handle.Store.Flush();
+                        _manifestDirty = true;
+                        if (wasResident)
+                            CheckpointGcwalToDiskLocked();
+                        else
+                            FlushGroupCommitLocked();
+                        return;
+                    }
+
+                    if (handle != null)
+                        handle.Store.SuppressFlushOnDispose = false;
+                    _manifestDirty = true;
+                    ArmGroupCommitTimerLocked();
+                    return;
+                }
+
+                if (changed)
+                {
+                    _manifestDirty = true;
+                    ArmGroupCommitTimerLocked();
+                }
             }
+        }
+        finally
+        {
+            RecordTiming(ref _cleanupTicks, ref _cleanupCalls, swStart);
         }
     }
 
     public override void Close(Object FileNode, Object FileDesc)
     {
-        lock (_fsLock)
+        long swStart = Stopwatch.GetTimestamp();
+        try
         {
-            if (FileDesc is OpenFileContext ctx)
+            lock (_fsLock)
             {
-                _activeContexts.Remove(ctx);
-                if (!ctx.CleanedUp && !ctx.IsDirectory && ctx.BlobId != Guid.Empty && _pendingNewUnclosedBlobs.Remove(ctx.BlobId))
+                if (FileDesc is OpenFileContext ctx)
                 {
-                    if (_manifest.Entries.TryGetValue(ctx.VirtualPath, out var unclosedEntry))
-                        RecordManifestUpsertLocked(unclosedEntry);
-                    _manifestDirty = true;
-                    ArmGroupCommitTimerLocked();
-                }
-                if (!ctx.IsDirectory && ctx.BlobId != Guid.Empty)
-                {
-                    Guid id = ctx.BlobId;
-                    ctx.BlobId = Guid.Empty;
-                    ReleaseBlob(id, markForDelete: false);
+                    _activeContexts.Remove(ctx);
+                    if (!ctx.CleanedUp && !ctx.IsDirectory && ctx.BlobId != Guid.Empty && _pendingNewUnclosedBlobs.Remove(ctx.BlobId))
+                    {
+                        if (_manifest.Entries.TryGetValue(ctx.VirtualPath, out var unclosedEntry))
+                            RecordManifestUpsertLocked(unclosedEntry);
+                        _manifestDirty = true;
+                        ArmGroupCommitTimerLocked();
+                    }
+                    if (!ctx.IsDirectory && ctx.BlobId != Guid.Empty)
+                    {
+                        Guid id = ctx.BlobId;
+                        ctx.BlobId = Guid.Empty;
+                        ReleaseBlob(id, markForDelete: false);
+                    }
                 }
             }
+        }
+        finally
+        {
+            RecordTiming(ref _closeTicks, ref _closeCalls, swStart);
         }
     }
 
@@ -1461,56 +1720,46 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
         out String FileName,
         out FspFileInfo FileInfo)
     {
-        TouchActivity();
-        lock (_fsLock)
+        long swStart = Stopwatch.GetTimestamp();
+        try
         {
-            FileName = null!;
-            FileInfo = default;
-
-            var ctx = (OpenFileContext)FileDesc;
-            if (!ctx.IsDirectory || !_manifest.Entries.TryGetValue(ctx.VirtualPath, out var dirEntry))
-                return false;
-
-            if (Context == null)
+            TouchActivity();
+            lock (_fsLock)
             {
-                var items = new List<(string Name, VaultEntry Entry)>();
-                if (ctx.VirtualPath != "\\")
+                FileName = null!;
+                FileInfo = default;
+
+                var ctx = (OpenFileContext)FileDesc;
+                if (!ctx.IsDirectory || !_manifest.Entries.TryGetValue(ctx.VirtualPath, out var dirEntry))
+                    return false;
+
+                if (Context == null)
                 {
-                    items.Add((".", dirEntry));
-                    string parentPath = GetParentPath(ctx.VirtualPath);
-                    items.Add(("..", _manifest.Entries.GetValueOrDefault(parentPath, dirEntry)));
+                    var items = GetSortedDirectoryListingLocked(ctx.VirtualPath, dirEntry);
+
+                    int startIndex = 0;
+                    if (!string.IsNullOrEmpty(Marker))
+                    {
+                        int found = items.BinarySearch((Marker, dirEntry), DirEntryNameComparer.Instance);
+                        startIndex = found >= 0 ? found + 1 : ~found;
+                    }
+
+                    Context = new DirEnumState { Items = items, Index = startIndex };
                 }
 
-                string prefix = ctx.VirtualPath == "\\" ? "\\" : ctx.VirtualPath + "\\";
-                foreach (var kv in _manifest.Entries)
-                {
-                    if (kv.Key == "\\") continue;
-                    if (!kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-                    string remainder = kv.Key[prefix.Length..];
-                    if (remainder.Contains('\\')) continue;
-                    items.Add((remainder, kv.Value));
-                }
+                var state = (DirEnumState)Context;
+                if (state.Index >= state.Items.Count)
+                    return false;
 
-                items.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
-
-                int startIndex = 0;
-                if (!string.IsNullOrEmpty(Marker))
-                {
-                    startIndex = items.FindIndex(i => StringComparer.OrdinalIgnoreCase.Compare(i.Name, Marker) > 0);
-                    if (startIndex < 0) startIndex = items.Count;
-                }
-
-                Context = new DirEnumState { Items = items, Index = startIndex };
+                var current = state.Items[state.Index++];
+                FileName = current.Name;
+                FillFileInfo(current.Entry, out FileInfo);
+                return true;
             }
-
-            var state = (DirEnumState)Context;
-            if (state.Index >= state.Items.Count)
-                return false;
-
-            var current = state.Items[state.Index++];
-            FileName = current.Name;
-            FillFileInfo(current.Entry, out FileInfo);
-            return true;
+        }
+        finally
+        {
+            RecordTiming(ref _readDirectoryTicks, ref _readDirectoryCalls, swStart);
         }
     }
 

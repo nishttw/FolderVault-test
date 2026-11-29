@@ -47,6 +47,7 @@ public sealed class ChunkedFileStore : IDisposable
     private readonly MemoryHardening.PinnedKeyBuffer _fileKey;
     private readonly MemoryHardening.PinnedKeyBuffer _headerMacKey;
     private readonly FileStream _stream;
+    private readonly AesGcm _aes;
     private readonly object _ioLock = new();
     private long _logicalLength;
     private bool _dirtyForFlush;
@@ -79,6 +80,7 @@ public sealed class ChunkedFileStore : IDisposable
         _fileKey = fileKey;
         _headerMacKey = headerMacKey;
         _stream = stream;
+        _aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes);
         _logicalLength = logicalLength;
     }
 
@@ -96,7 +98,7 @@ public sealed class ChunkedFileStore : IDisposable
         CryptographicOperations.ZeroMemory(rawFileKey);
         CryptographicOperations.ZeroMemory(rawMacKey);
 
-        var stream = new FileStream(blobPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.RandomAccess);
+        var stream = new FileStream(blobPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.RandomAccess);
         try
         {
             WriteAuthenticatedHeaderInternal(stream, blobId, 0, pinnedMacKey.Bytes);
@@ -130,7 +132,7 @@ public sealed class ChunkedFileStore : IDisposable
         CryptographicOperations.ZeroMemory(rawFileKey);
         CryptographicOperations.ZeroMemory(rawMacKey);
 
-        var stream = new FileStream(blobPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.RandomAccess);
+        var stream = new FileStream(blobPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 4096, FileOptions.RandomAccess);
         try
         {
             string walPath = blobPath + ".wal";
@@ -191,7 +193,6 @@ public sealed class ChunkedFileStore : IDisposable
 
             byte[] rawBuf = ArrayPool<byte>.Shared.Rent(EncryptedChunkStride);
             byte[] plainBuf = ArrayPool<byte>.Shared.Rent(PlaintextChunkSize);
-            using var aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes);
             try
             {
                 while (totalRead < toRead)
@@ -201,7 +202,7 @@ public sealed class ChunkedFileStore : IDisposable
                     int offsetInChunk = (int)(pos % PlaintextChunkSize);
                     int copyLen = Math.Min(toRead - totalRead, PlaintextChunkSize - offsetInChunk);
 
-                    int plainLen = DecryptChunkIntoInternal(aes, chunkIndex, plainBuf, rawBuf);
+                    int plainLen = DecryptChunkIntoInternal(_aes, chunkIndex, plainBuf, rawBuf);
                     plainBuf.AsSpan(offsetInChunk, Math.Min(copyLen, plainLen - offsetInChunk))
                         .CopyTo(destination.Slice(totalRead, copyLen));
 
@@ -260,11 +261,11 @@ public sealed class ChunkedFileStore : IDisposable
                 : (offset / PlaintextChunkSize);
             long lastChunk = (writeEnd - 1) / PlaintextChunkSize;
 
-            var prepared = new List<PreparedChunkRecord>(MaxChunksPerTransaction);
-            byte[] plainBuf = new byte[PlaintextChunkSize];
+            int initialCapacity = (int)Math.Min(MaxChunksPerTransaction, lastChunk - firstChunk + 1);
+            var prepared = new List<PreparedChunkRecord>(initialCapacity);
+            byte[] plainBuf = ArrayPool<byte>.Shared.Rent(PlaintextChunkSize);
             int appliedBase = 0;
 
-            using var aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes);
             try
             {
                 for (long batchStart = firstChunk; batchStart <= lastChunk; batchStart += MaxChunksPerTransaction)
@@ -308,7 +309,7 @@ public sealed class ChunkedFileStore : IDisposable
                         prepared.Add(new PreparedChunkRecord
                         {
                             ChunkIndex = chunkIndex,
-                            EncryptedRecord = EncryptChunkRecordInternal(aes, chunkIndex, plainChunk)
+                            EncryptedRecord = EncryptChunkRecordInternal(_aes, chunkIndex, plainChunk)
                         });
                     }
 
@@ -327,7 +328,8 @@ public sealed class ChunkedFileStore : IDisposable
             }
             finally
             {
-                CryptographicOperations.ZeroMemory(plainBuf);
+                CryptographicOperations.ZeroMemory(plainBuf.AsSpan(0, PlaintextChunkSize));
+                ArrayPool<byte>.Shared.Return(plainBuf);
             }
 
             return source.Length;
@@ -413,11 +415,10 @@ public sealed class ChunkedFileStore : IDisposable
             byte[] existing = DecryptChunkInternal(lastChunkIndex);
             try
             {
-                using var aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes);
                 prepared.Add(new PreparedChunkRecord
                 {
                     ChunkIndex = lastChunkIndex,
-                    EncryptedRecord = EncryptChunkRecordInternal(aes, lastChunkIndex, existing.AsSpan(0, tailLen))
+                    EncryptedRecord = EncryptChunkRecordInternal(_aes, lastChunkIndex, existing.AsSpan(0, tailLen))
                 });
             }
             finally
@@ -433,10 +434,9 @@ public sealed class ChunkedFileStore : IDisposable
             // Zero-extend in ordered WAL batches of at most MaxChunksPerTransaction (16 MiB)
             long firstChunk = _logicalLength / PlaintextChunkSize;
             long lastChunk = (newLength - 1) / PlaintextChunkSize;
-            byte[] plainBuf = new byte[PlaintextChunkSize];
+            byte[] plainBuf = ArrayPool<byte>.Shared.Rent(PlaintextChunkSize);
             int appliedBase = 0;
 
-            using var aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes);
             try
             {
                 for (long batchStart = firstChunk; batchStart <= lastChunk; batchStart += MaxChunksPerTransaction)
@@ -467,7 +467,7 @@ public sealed class ChunkedFileStore : IDisposable
                         prepared.Add(new PreparedChunkRecord
                         {
                             ChunkIndex = chunkIndex,
-                            EncryptedRecord = EncryptChunkRecordInternal(aes, chunkIndex, plainChunk)
+                            EncryptedRecord = EncryptChunkRecordInternal(_aes, chunkIndex, plainChunk)
                         });
                     }
 
@@ -484,7 +484,8 @@ public sealed class ChunkedFileStore : IDisposable
             }
             finally
             {
-                CryptographicOperations.ZeroMemory(plainBuf);
+                CryptographicOperations.ZeroMemory(plainBuf.AsSpan(0, PlaintextChunkSize));
+                ArrayPool<byte>.Shared.Return(plainBuf);
             }
         }
     }
@@ -678,10 +679,9 @@ public sealed class ChunkedFileStore : IDisposable
 
         byte[] raw = ArrayPool<byte>.Shared.Rent(ChunkOverhead + expectedPlainLen);
         byte[] plaintext = new byte[expectedPlainLen];
-        using var aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes);
         try
         {
-            DecryptChunkIntoInternal(aes, chunkIndex, plaintext, raw);
+            DecryptChunkIntoInternal(_aes, chunkIndex, plaintext, raw);
             return plaintext;
         }
         finally
@@ -788,6 +788,7 @@ public sealed class ChunkedFileStore : IDisposable
             }
             finally
             {
+                _aes.Dispose();
                 _stream.Dispose();
                 _fileKey.Dispose();
                 _headerMacKey.Dispose();

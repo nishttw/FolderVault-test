@@ -61,6 +61,8 @@ public sealed class Phase2aTests : IDisposable
         string expectedHash = Convert.ToHexString(SHA256.HashData(payload));
 
         var bucketRates = new double[fileCount / bucketSize];
+        var bucketTimings = new EncryptedVaultFileSystem.FileSystemCallbackTimings?[fileCount / bucketSize];
+        _ = m.TakeAndResetFileSystemTimings(vm.VaultId);
         var sw = Stopwatch.StartNew();
         var bucketSw = Stopwatch.StartNew();
         for (int i = 0; i < fileCount; i++)
@@ -72,7 +74,9 @@ public sealed class Phase2aTests : IDisposable
 
             if ((i + 1) % bucketSize == 0)
             {
-                bucketRates[i / bucketSize] = bucketSize / Math.Max(0.001, bucketSw.Elapsed.TotalSeconds);
+                int bucketIdx = i / bucketSize;
+                bucketRates[bucketIdx] = bucketSize / Math.Max(0.001, bucketSw.Elapsed.TotalSeconds);
+                bucketTimings[bucketIdx] = m.TakeAndResetFileSystemTimings(vm.VaultId);
                 bucketSw.Restart();
             }
         }
@@ -81,6 +85,26 @@ public sealed class Phase2aTests : IDisposable
         double filesPerSec = fileCount / Math.Max(0.001, sw.Elapsed.TotalSeconds);
         string per1kSummary = string.Join(" -> ", bucketRates.Select(r => $"{r:F0}"));
         ReviewReport.Line(_out, $"2A-2/2A-15 unlocked vault 5,000 x 1 KB: {sw.Elapsed.TotalSeconds:F2} s ({filesPerSec:F0} files/s; per-1k: {per1kSummary} files/s)");
+        for (int b = 0; b < bucketTimings.Length; b++)
+        {
+            var t = bucketTimings[b];
+            if (t == null) continue;
+            int startFile = b * bucketSize + 1;
+            int endFile = (b + 1) * bucketSize;
+            ReviewReport.Line(
+                _out,
+                $"2A-22 timings [{startFile}-{endFile}] ({bucketRates[b]:F0} files/s): " +
+                $"Create={t.Create.ElapsedMs:F1}ms({t.Create.Calls}) " +
+                $"Open={t.Open.ElapsedMs:F1}ms({t.Open.Calls}) " +
+                $"Write={t.Write.ElapsedMs:F1}ms({t.Write.Calls}) " +
+                $"Cleanup={t.Cleanup.ElapsedMs:F1}ms({t.Cleanup.Calls}) " +
+                $"Close={t.Close.ElapsedMs:F1}ms({t.Close.Calls}) " +
+                $"GetSec={t.GetSecurityByName.ElapsedMs:F1}ms({t.GetSecurityByName.Calls}) " +
+                $"ReadDir={t.ReadDirectory.ElapsedMs:F1}ms({t.ReadDirectory.Calls}) " +
+                $"Overwrite={t.Overwrite.ElapsedMs:F1}ms({t.Overwrite.Calls}) " +
+                $"GroupCommitFlush={t.GroupCommitFlush.ElapsedMs:F1}ms({t.GroupCommitFlush.Calls}) " +
+                $"Checkpoint={t.Checkpoint.ElapsedMs:F1}ms({t.Checkpoint.Calls})");
+        }
         Assert.True(filesPerSec >= 200.0, $"Expected >= 200 files/s, measured {filesPerSec:F1} files/s.");
         Assert.True(bucketRates[^1] >= bucketRates[0] * 0.5,
             $"Small-file rate degraded too sharply as vault grew: first 1k = {bucketRates[0]:F1} files/s, last 1k = {bucketRates[^1]:F1} files/s.");
