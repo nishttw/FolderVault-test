@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using FolderVault.Crypto;
 using FolderVault.FileSystem;
 using FolderVault.Services;
+using Microsoft.Win32;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -166,6 +167,37 @@ public sealed class Phase2aTests : IDisposable
                 Assert.Equal(kv.Value, actual);
             }
             Assert.Equal(LockAttemptResult.Locked, mAfterCrash.TryLockVault(vaultId, force: false, out _));
+        }
+    }
+
+    [Fact]
+    public void Phase2a_2A3_RemoveNeverShowExt_DeletesLegacyValuesFromExtAndProgId()
+    {
+        string testRootName = @"Software\FolderVault_2A3_Test_" + Guid.NewGuid().ToString("N");
+        try
+        {
+            using var testClasses = Registry.CurrentUser.CreateSubKey(testRootName);
+            using (var ext = testClasses.CreateSubKey(".fvault"))
+            {
+                ext.SetValue(string.Empty, "FolderVault.ProtectedFolder");
+                ext.SetValue("NeverShowExt", string.Empty);
+            }
+            using (var prog = testClasses.CreateSubKey("FolderVault.ProtectedFolder"))
+            {
+                prog.SetValue(string.Empty, "Protected Folder (FolderVault)");
+                prog.SetValue("NeverShowExt", string.Empty);
+            }
+
+            ShellIntegration.RemoveNeverShowExt(testClasses);
+
+            using (var extAfter = testClasses.OpenSubKey(".fvault"))
+                Assert.Null(extAfter?.GetValue("NeverShowExt"));
+            using (var progAfter = testClasses.OpenSubKey("FolderVault.ProtectedFolder"))
+                Assert.Null(progAfter?.GetValue("NeverShowExt"));
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(testRootName, throwOnMissingSubKey: false);
         }
     }
 

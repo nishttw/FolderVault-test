@@ -22,28 +22,59 @@ public static class ShellIntegration
 
     public static void RegisterFileAssociation(string exePath)
     {
-        using (var extKey = Registry.CurrentUser.CreateSubKey($@"Software\Classes\{Extension}"))
+        using (var classesRoot = Registry.CurrentUser.CreateSubKey(@"Software\Classes"))
         {
-            extKey.SetValue(string.Empty, ProgId);
-            extKey.SetValue("PerceivedType", "system");
-        }
+            RemoveNeverShowExt(classesRoot);
 
-        using (var progKey = Registry.CurrentUser.CreateSubKey($@"Software\Classes\{ProgId}"))
-        {
-            progKey.SetValue(string.Empty, "Protected Folder (FolderVault)");
-            progKey.SetValue("NeverShowExt", string.Empty);
+            using (var extKey = classesRoot.CreateSubKey(Extension))
+            {
+                extKey.SetValue(string.Empty, ProgId);
+                extKey.SetValue("PerceivedType", "system");
+                extKey.DeleteValue("NeverShowExt", throwOnMissingValue: false);
+            }
 
-            using (var iconKey = progKey.CreateSubKey("DefaultIcon"))
-                iconKey.SetValue(string.Empty, @"%SystemRoot%\System32\shell32.dll,47");
+            using (var progKey = classesRoot.CreateSubKey(ProgId))
+            {
+                progKey.SetValue(string.Empty, "Protected Folder (FolderVault)");
+                progKey.DeleteValue("NeverShowExt", throwOnMissingValue: false);
 
-            using (var openCmd = progKey.CreateSubKey(@"shell\open\command"))
-                openCmd.SetValue(string.Empty, $"\"{exePath}\" --unlock \"%1\"");
+                using (var iconKey = progKey.CreateSubKey("DefaultIcon"))
+                    iconKey.SetValue(string.Empty, @"%SystemRoot%\System32\shell32.dll,47");
 
-            using (var openVerb = progKey.CreateSubKey(@"shell\open"))
-                openVerb.SetValue(string.Empty, "Unlock Protected Folder...");
+                using (var openCmd = progKey.CreateSubKey(@"shell\open\command"))
+                    openCmd.SetValue(string.Empty, $"\"{exePath}\" --unlock \"%1\"");
+
+                using (var openVerb = progKey.CreateSubKey(@"shell\open"))
+                    openVerb.SetValue(string.Empty, "Unlock Protected Folder...");
+            }
         }
 
         NotifyShellAssociationChanged();
+    }
+
+    /// <summary>
+    /// Removes legacy NeverShowExt entries from .fvault and its ProgId so users always see
+    /// the real .fvault extension in Windows Explorer.
+    /// </summary>
+    public static void RemoveNeverShowExt(RegistryKey classesRoot)
+    {
+        string? priorProgId = null;
+        using (var extKey = classesRoot.OpenSubKey(Extension, writable: true))
+        {
+            if (extKey != null)
+            {
+                priorProgId = extKey.GetValue(string.Empty) as string;
+                extKey.DeleteValue("NeverShowExt", throwOnMissingValue: false);
+            }
+        }
+
+        foreach (string candidateProgId in new[] { ProgId, priorProgId }
+                     .Where(p => !string.IsNullOrWhiteSpace(p))
+                     .Distinct(StringComparer.OrdinalIgnoreCase)!)
+        {
+            using var progKey = classesRoot.OpenSubKey(candidateProgId!, writable: true);
+            progKey?.DeleteValue("NeverShowExt", throwOnMissingValue: false);
+        }
     }
 
     /// <summary>
