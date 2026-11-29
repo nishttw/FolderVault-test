@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -939,10 +940,10 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             if (!_openBlobs.TryGetValue(ctx.BlobId, out var handle)) return STATUS_INVALID_HANDLE;
             if ((long)Offset >= handle.Store.LogicalLength) return STATUS_END_OF_FILE;
 
-            byte[] temp = new byte[Length];
+            byte[] temp = ArrayPool<byte>.Shared.Rent((int)Length);
             try
             {
-                int read = handle.Store.Read((long)Offset, temp);
+                int read = handle.Store.Read((long)Offset, temp.AsSpan(0, (int)Length));
                 if (read <= 0) return STATUS_END_OF_FILE;
                 Marshal.Copy(temp, 0, Buffer, read);
                 BytesTransferred = (uint)read;
@@ -950,7 +951,8 @@ public sealed class EncryptedVaultFileSystem : FileSystemBase, IDisposable
             }
             finally
             {
-                CryptographicOperations.ZeroMemory(temp);
+                CryptographicOperations.ZeroMemory(temp.AsSpan(0, (int)Length));
+                ArrayPool<byte>.Shared.Return(temp);
             }
         }
     }

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
@@ -188,18 +189,31 @@ public sealed class ChunkedFileStore : IDisposable
             int toRead = (int)Math.Min(destination.Length, _logicalLength - offset);
             int totalRead = 0;
 
-            while (totalRead < toRead)
+            byte[] rawBuf = ArrayPool<byte>.Shared.Rent(EncryptedChunkStride);
+            byte[] plainBuf = ArrayPool<byte>.Shared.Rent(PlaintextChunkSize);
+            using var aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes);
+            try
             {
-                long pos = offset + totalRead;
-                long chunkIndex = pos / PlaintextChunkSize;
-                int offsetInChunk = (int)(pos % PlaintextChunkSize);
-                int copyLen = Math.Min(toRead - totalRead, PlaintextChunkSize - offsetInChunk);
+                while (totalRead < toRead)
+                {
+                    long pos = offset + totalRead;
+                    long chunkIndex = pos / PlaintextChunkSize;
+                    int offsetInChunk = (int)(pos % PlaintextChunkSize);
+                    int copyLen = Math.Min(toRead - totalRead, PlaintextChunkSize - offsetInChunk);
 
-                byte[] plainChunk = DecryptChunkInternal(chunkIndex);
-                try { plainChunk.AsSpan(offsetInChunk, copyLen).CopyTo(destination.Slice(totalRead, copyLen)); }
-                finally { CryptographicOperations.ZeroMemory(plainChunk); }
+                    int plainLen = DecryptChunkIntoInternal(aes, chunkIndex, plainBuf, rawBuf);
+                    plainBuf.AsSpan(offsetInChunk, Math.Min(copyLen, plainLen - offsetInChunk))
+                        .CopyTo(destination.Slice(totalRead, copyLen));
 
-                totalRead += copyLen;
+                    totalRead += copyLen;
+                }
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plainBuf.AsSpan(0, PlaintextChunkSize));
+                CryptographicOperations.ZeroMemory(rawBuf.AsSpan(0, EncryptedChunkStride));
+                ArrayPool<byte>.Shared.Return(plainBuf);
+                ArrayPool<byte>.Shared.Return(rawBuf);
             }
 
             return totalRead;
@@ -662,26 +676,45 @@ public sealed class ChunkedFileStore : IDisposable
         if (expectedPlainLen <= 0)
             return Array.Empty<byte>();
 
+        byte[] raw = ArrayPool<byte>.Shared.Rent(ChunkOverhead + expectedPlainLen);
+        byte[] plaintext = new byte[expectedPlainLen];
+        using var aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes);
+        try
+        {
+            DecryptChunkIntoInternal(aes, chunkIndex, plaintext, raw);
+            return plaintext;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(raw.AsSpan(0, ChunkOverhead + expectedPlainLen));
+            ArrayPool<byte>.Shared.Return(raw);
+        }
+    }
+
+    private int DecryptChunkIntoInternal(AesGcm aes, long chunkIndex, Span<byte> plaintextDest, byte[] rawScratch)
+    {
+        int expectedPlainLen = GetChunkPlaintextLength(chunkIndex, _logicalLength);
+        if (expectedPlainLen <= 0)
+            return 0;
+
         long diskOffset = HeaderSize + chunkIndex * (long)EncryptedChunkStride;
         int diskLen = ChunkOverhead + expectedPlainLen;
-        byte[] raw = new byte[diskLen];
+        if (_stream.Position != diskOffset)
+            _stream.Seek(diskOffset, SeekOrigin.Begin);
 
-        _stream.Seek(diskOffset, SeekOrigin.Begin);
-        int read = ReadExact(_stream, raw);
+        int read = ReadExact(_stream, rawScratch, diskLen);
         if (read != diskLen)
             throw new CryptographicException($"Truncated ciphertext at chunk {chunkIndex}.");
 
-        ReadOnlySpan<byte> nonce = raw.AsSpan(0, VaultCrypto.NonceSizeBytes);
-        ReadOnlySpan<byte> tag = raw.AsSpan(VaultCrypto.NonceSizeBytes, VaultCrypto.TagSizeBytes);
-        ReadOnlySpan<byte> ciphertext = raw.AsSpan(ChunkOverhead, expectedPlainLen);
+        ReadOnlySpan<byte> nonce = rawScratch.AsSpan(0, VaultCrypto.NonceSizeBytes);
+        ReadOnlySpan<byte> tag = rawScratch.AsSpan(VaultCrypto.NonceSizeBytes, VaultCrypto.TagSizeBytes);
+        ReadOnlySpan<byte> ciphertext = rawScratch.AsSpan(ChunkOverhead, expectedPlainLen);
 
-        byte[] plaintext = new byte[expectedPlainLen];
         Span<byte> aad = stackalloc byte[28];
         BuildChunkAad(aad, _blobId, chunkIndex);
 
-        using var aes = new AesGcm(_fileKey.Bytes, VaultCrypto.TagSizeBytes);
-        aes.Decrypt(nonce, ciphertext, tag, plaintext, aad);
-        return plaintext;
+        aes.Decrypt(nonce, ciphertext, tag, plaintextDest[..expectedPlainLen], aad);
+        return expectedPlainLen;
     }
 
     public static long CalculatePhysicalSize(long logicalLength)
@@ -723,11 +756,14 @@ public sealed class ChunkedFileStore : IDisposable
     }
 
     private static int ReadExact(Stream stream, byte[] buffer)
+        => ReadExact(stream, buffer, buffer.Length);
+
+    private static int ReadExact(Stream stream, byte[] buffer, int count)
     {
         int total = 0;
-        while (total < buffer.Length)
+        while (total < count)
         {
-            int n = stream.Read(buffer, total, buffer.Length - total);
+            int n = stream.Read(buffer, total, count - total);
             if (n == 0) break;
             total += n;
         }
