@@ -1,5 +1,24 @@
 # FolderVault — Changelog
 
+## v2.6.0
+Phase 2A quality, performance, and engineering updates (`2A-1`–`2A-7`):
+
+1. **2A-1 — Fix Duplicate Startup Recovery Entry (`VaultManager.cs`):**
+   - Skips vaults already owned by an active `.ptxn.json` transaction in Loop 3 of `RunStartupRecovery()` so interrupted `SettingsCommitted` vaults with damaged `vault.meta` produce a single `PendingPostCommitVerification` item rather than a duplicate `FailedStartupRecovery` entry.
+2. **2A-2 — Fast Group-Committed Small-File Writes (`VaultGroupJournal.cs`, `ChunkedFileStore.cs`, `EncryptedVaultFileSystem.cs`, `VaultManager.cs`):**
+   - Replaces per-file `FlushFileBuffers` and full `manifest.enc` rewrites on closed small files (`<= 256 KiB`) with an AES-256-GCM authenticated batch write-ahead journal (`gcwal\batch_*.wal`) flushed on a 350 ms group-commit timer (or every 512 files / 4 MiB) before `manifest.enc` commits, with full journal replay on mount and unprotect and clean checkpointing on lock/unmount.
+   - Defers unclosed brand-new blob flushes and avoids publishing half-written open files into `manifest.enc` until closed or flushed, preserving sub-second crash durability (`< 1 s`) alongside high small-file and large-file throughput.
+3. **2A-3 — Visible `.fvault` Extension (`ShellIntegration.cs`):**
+   - Stops setting `NeverShowExt` on `FolderVault.ProtectedFolder` and actively deletes legacy `NeverShowExt` registry values from `.fvault` and its ProgId on startup.
+4. **2A-4 — Safe Exception Logging & Plain Error Dialogs (`SafeExceptionLogger.cs`, `App.xaml.cs`, `InactivityMonitor.cs`, `SingleInstanceIpc.cs`, `EncryptedVaultFileSystem.cs`):**
+   - Wires global unhandled exception handlers (`DispatcherUnhandledException`, `AppDomain.UnhandledException`, `TaskScheduler.UnobservedTaskException`) and logs background errors under `%LOCALAPPDATA%\FolderVault\logs` with secret-field scrubbing (no passwords, keys, or file contents) and a concise user error message.
+5. **2A-5 — Remove Unreferenced `SetStartWithWindows` (`ShellIntegration.cs`):**
+   - Removes the unused `SetStartWithWindows` method and `RunKeyPath`/`RunValueName` constants to eliminate dead HKCU startup-persistence code.
+6. **2A-6 — Zero Build Warnings (`EncryptedVaultFileSystem.cs`):**
+   - Removes duplicate `FILE_DIRECTORY_FILE`, `FILE_NON_DIRECTORY_FILE`, and `FILE_DELETE_ON_CLOSE` constants after verifying identical `uint` values on `Fsp.FileSystemBase`, eliminating all `CS0108` warnings.
+7. **2A-7 — Node 24 CI Actions & Phase 2A Quick Run (`.github/workflows/test.yml`):**
+   - Upgrades `actions/checkout` (`v7`), `actions/setup-dotnet` (`v6`), and `actions/upload-artifact` (`v7`) to Node 24 releases and includes Phase 2A tests and measurements in the quick workflow run summary.
+
 ## v2.5.0
 Bug-fix and performance release addressing issues P1–P8:
 

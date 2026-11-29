@@ -9,9 +9,9 @@
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>FolderVault</AssemblyName>
     <RootNamespace>FolderVault</RootNamespace>
-    <Version>2.5.0</Version>
+    <Version>2.6.0</Version>
     <Authors>FolderVault</Authors>
-    <Description>Hardened AES-256-GCM Individual Folder Password Protection for Windows 11 (v2.5)</Description>
+    <Description>Hardened AES-256-GCM Individual Folder Password Protection for Windows 11 (v2.6)</Description>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
